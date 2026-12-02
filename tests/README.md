@@ -22,16 +22,16 @@ file (it is gitignored) that inherits `host` and names the tools, for example:
   "version": 6,
   "configurePresets": [{
     "name": "local", "inherits": "host", "binaryDir": "${sourceDir}/build/host",
-    "environment": { "PATH": "D:/Soft/mingw64/bin;$penv{PATH}" },
+    "environment": { "PATH": "C:/path/to/mingw64/bin;$penv{PATH}" },
     "cacheVariables": {
-      "CMAKE_C_COMPILER": "D:/Soft/mingw64/bin/gcc.exe",
-      "CMAKE_MAKE_PROGRAM": "D:/Soft/mingw64/bin/ninja.exe"
+      "CMAKE_C_COMPILER": "C:/path/to/mingw64/bin/gcc.exe",
+      "CMAKE_MAKE_PROGRAM": "C:/path/to/mingw64/bin/ninja.exe"
     }
   }],
   "buildPresets": [{ "name": "local", "configurePreset": "local" }],
   "testPresets": [{
     "name": "local", "inherits": "host", "configurePreset": "local",
-    "environment": { "PATH": "D:/Soft/mingw64/bin;$penv{PATH}" }
+    "environment": { "PATH": "C:/path/to/mingw64/bin;$penv{PATH}" }
   }]
 }
 ```

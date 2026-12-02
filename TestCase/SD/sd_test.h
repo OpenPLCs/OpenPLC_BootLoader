@@ -22,7 +22,7 @@
 // The GPIO pin map, HAL_SD_Init() parameters (1-bit bus, ClockDiv=0) and
 // the SDMMC clock source (PLL2 -> ~50MHz kernel clock, M=2/N=12/P=2/Q=2/
 // R=3) are copied from a known-working sibling firmware for the same
-// Bridge board (E:\WorkSpace\Schaeffer-AG\ref\Hello_World_OpenPLC\Core\Src\sdmmc.c
+// Bridge board ($REF/Core/Src/sdmmc.c
 // and its main.c's PeriphCommonClock_Config()), not reverse-engineered.
 //
 // Unlike the SDRAM test, this test does NOT use raw sector pokes for the
