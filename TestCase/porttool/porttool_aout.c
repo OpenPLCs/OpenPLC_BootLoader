@@ -23,7 +23,6 @@
 
 #include "main.h"
 #include <stdio.h>
-#include <string.h>
 
 #if PORTTOOL_ENABLE
 
@@ -39,11 +38,6 @@ static int      aout_inited;
 
 static porttool_echo_t aout_echo;
 
-static void aout_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&aout_echo, value);
-}
-
 static void aout_drive(void)
 {
     for (int i = 1; i <= PORT_AOUT_COUNT; i++) {
@@ -55,7 +49,6 @@ static void aout_drive(void)
 static int aout_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[64];
-    uint32_t v;
 
     uint32_t want_mask   = aout_mask;
     uint32_t want_period = aout_period_ms;
@@ -65,43 +58,29 @@ static int aout_apply(const char *args, char *err, uint32_t err_len)
         want_mv[i] = aout_mv[i];
     }
 
-    if (PortCmd_GetStr(args, "ch", probe, sizeof(probe))) {
-        if (!PortCmd_GetMask(args, "ch", PORT_AOUT_COUNT, &v) || v == 0U) {
-            snprintf(err, err_len, "ch=\"%s\" must be channels 1..%d separated by commas",
-                     probe, PORT_AOUT_COUNT);
-            return 0;
-        }
-        want_mask = v;
+    if (!PortCmd_GetChannels(args, probe, sizeof(probe), PORT_AOUT_COUNT, &want_mask,
+                             err, err_len)) {
+        return 0;
     }
 
-    if (PortCmd_GetStr(args, "mv", probe, sizeof(probe))) {
-        if (strchr(probe, ':') != NULL) {
-            if (!PortCmd_GetPairs(args, "mv", PORT_AOUT_COUNT, AOUT_MV_MAX,
-                                  want_mv, NULL)) {
-                snprintf(err, err_len,
-                         "mv=\"%s\" must be like 1:500,2:1500 - outputs 1..%d, "
-                         "0..%lu mV, each output named at most once",
-                         probe, PORT_AOUT_COUNT, (unsigned long)AOUT_MV_MAX);
-                return 0;
-            }
-        } else {
-            if (!PortCmd_GetU32(args, "mv", &v) || v > AOUT_MV_MAX) {
-                snprintf(err, err_len, "mv=\"%s\" must be 0..%lu millivolts",
-                         probe, (unsigned long)AOUT_MV_MAX);
-                return 0;
-            }
-            for (int i = 0; i < PORT_AOUT_COUNT; i++) {
-                want_mv[i] = v;
-            }
-        }
+    switch (PortCmd_GetVals(args, "mv", probe, sizeof(probe), PORT_AOUT_COUNT,
+                            0U, AOUT_MV_MAX, want_mv)) {
+    case PORTCMD_VALS_BAD_PAIRS:
+        snprintf(err, err_len,
+                 "mv=\"%s\" must be like 1:500,2:1500 - outputs 1..%d, "
+                 "0..%lu mV, each output named at most once",
+                 probe, PORT_AOUT_COUNT, (unsigned long)AOUT_MV_MAX);
+        return 0;
+    case PORTCMD_VALS_BAD_ONE:
+        snprintf(err, err_len, "mv=\"%s\" must be 0..%lu millivolts",
+                 probe, (unsigned long)AOUT_MV_MAX);
+        return 0;
+    default:
+        break;
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     aout_mask      = want_mask;
@@ -161,26 +140,22 @@ static void aout_tick(uint32_t now_ms)
     char body[PORTTOOL_REPLY_MAX];
     uint32_t n;
 
-    if ((int32_t)(now_ms - aout_due_ms) < 0) {
+    if (!PortTool_Due(&aout_due_ms, now_ms, aout_period_ms)) {
         return;
     }
-    aout_due_ms = now_ms + aout_period_ms;
 
-    PortTool_EchoTick(&aout_echo);
-    n = PortTool_EchoFields(&aout_echo, body, sizeof(body));
+    n = PortTool_EchoNext(&aout_echo, body, sizeof(body));
 
-    for (int i = 1; i <= PORT_AOUT_COUNT && n < sizeof(body); i++) {
+    for (int i = 1; i <= PORT_AOUT_COUNT; i++) {
         if ((aout_mask & (1U << (i - 1))) == 0U) { continue; }
         uint32_t asked = aout_mv[i - 1];
         /* ef<n>: the XTR111 fault pin's raw level; which level means fault
          * is the plan's to judge (DECISIONS.md 22). */
-        int w = snprintf(body + n, sizeof(body) - n, " ch%d=%lu/%lu/%lu ef%d=%d",
-                         i, (unsigned long)asked,
-                         (unsigned long)PortDac_QuantisedMv(asked),
-                         (unsigned long)PortDac_ExpectedMicroamps(asked),
-                         i, PortDac_FaultLevel(i));
-        if (w < 0) { break; }
-        n += (uint32_t)w;
+        PortCmd_Append(body, sizeof(body), &n, " ch%d=%lu/%lu/%lu ef%d=%d",
+                       i, (unsigned long)asked,
+                       (unsigned long)PortDac_QuantisedMv(asked),
+                       (unsigned long)PortDac_ExpectedMicroamps(asked),
+                       i, PortDac_FaultLevel(i));
     }
 
     PortTool_Frame("aout", "%s", body);
@@ -217,7 +192,7 @@ porttool_port_t porttool_aout = {
     .set      = aout_set,
     .stop     = aout_stop,
     .tick     = aout_tick,
-    .echo     = aout_echo_got,
+    .echo     = &aout_echo,
     .caps     = aout_caps,
     .limits   = aout_limits,
 };

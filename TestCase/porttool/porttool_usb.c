@@ -47,7 +47,6 @@
 #include "usbd_def.h"
 
 #include <stdio.h>
-#include <string.h>
 
 #if PORTTOOL_ENABLE
 
@@ -75,6 +74,10 @@ typedef enum {
     USB_MODE_FILE,
 } usb_mode_t;
 
+/* Indexed by usb_mode_t. */
+static const char *const usb_words[] = { "echo", "sink", "source", "info", "mirror", "file" };
+#define USB_WORDS (sizeof(usb_words) / sizeof(usb_words[0]))
+
 static usb_mode_t usb_mode = USB_MODE_ECHO;
 static uint32_t   usb_period_ms = USB_PERIOD_DEF_MS;
 static uint32_t   usb_due_ms;
@@ -82,9 +85,7 @@ static uint32_t   usb_due_ms;
 static int usb_stack_started;   /* MX_USB_DEVICE_Init has run - only once */
 static int usb_running;
 
-static uint32_t usb_rx_bytes;
-static uint32_t usb_tx_bytes;
-static uint32_t usb_window_bytes;   /* bytes moved since the last frame */
+static porttool_stream_t usb_io;
 static uint32_t usb_busy;           /* writes the endpoint refused */
 static uint32_t usb_drop;           /* mirror bytes lost to a full ring */
 
@@ -110,18 +111,6 @@ static porttool_echo_t usb_echo;
 
 /* What source mode pushes; only the rate matters. */
 static const uint8_t usb_filler[USB_CHUNK] = { 0 };
-
-static const char *usb_mode_name(usb_mode_t m)
-{
-    switch (m) {
-    case USB_MODE_SINK:   return "sink";
-    case USB_MODE_SOURCE: return "source";
-    case USB_MODE_INFO:   return "info";
-    case USB_MODE_MIRROR: return "mirror";
-    case USB_MODE_FILE:   return "file";
-    default:              return "echo";
-    }
-}
 
 /* The device state; only "cfg" means the PC has opened the pipe. */
 static const char *usb_state_name(uint8_t st)
@@ -156,8 +145,7 @@ static uint32_t usb_send(const uint8_t *data, uint16_t len)
         usb_busy++;
         return 0;
     }
-    usb_tx_bytes     += len;
-    usb_window_bytes += len;
+    PortTool_StreamTx(&usb_io, len);
     return len;
 }
 
@@ -170,8 +158,7 @@ void PortUsb_Received(const uint8_t *data, uint32_t len)
         return;
     }
 
-    usb_rx_bytes     += len;
-    usb_window_bytes += len;
+    PortTool_StreamRx(&usb_io, len);
 
     if (usb_mode == USB_MODE_FILE) {
         PortSdFile_Rx(data, len);
@@ -201,34 +188,17 @@ void PortUsb_Received(const uint8_t *data, uint32_t len)
 static int usb_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[64];
-    uint32_t v;
 
-    usb_mode_t want_mode   = usb_mode;
-    uint32_t   want_period = usb_period_ms;
+    uint32_t want_mode   = (uint32_t)usb_mode;
+    uint32_t want_period = usb_period_ms;
 
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if      (strcmp(probe, "echo")   == 0) { want_mode = USB_MODE_ECHO; }
-        else if (strcmp(probe, "sink")   == 0) { want_mode = USB_MODE_SINK; }
-        else if (strcmp(probe, "source") == 0) { want_mode = USB_MODE_SOURCE; }
-        else if (strcmp(probe, "info")   == 0) { want_mode = USB_MODE_INFO; }
-        else if (strcmp(probe, "mirror") == 0) { want_mode = USB_MODE_MIRROR; }
-        else if (strcmp(probe, "file")   == 0) { want_mode = USB_MODE_FILE; }
-        else {
-            snprintf(err, err_len,
-                     "mode=\"%s\" must be echo, sink, source, info, mirror or file", probe);
-            return 0;
-        }
+    if (!PortCmd_GetChoice(args, "mode", usb_words, USB_WORDS, "must be", &want_mode,
+                           err, err_len) ||
+        !PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
-    }
-
-    usb_mode      = want_mode;
+    usb_mode      = (usb_mode_t)want_mode;
     usb_period_ms = want_period;
     return 1;
 }
@@ -253,9 +223,7 @@ static int usb_start(const char *args, char *err, uint32_t err_len)
 
     /* Not refused when the PC has not opened the port: state= reports that. */
     PortTool_EchoReset(&usb_echo);
-    usb_rx_bytes     = 0;
-    usb_tx_bytes     = 0;
-    usb_window_bytes = 0;
+    PortTool_StreamReset(&usb_io);
     usb_busy         = 0;
     usb_drop         = 0;
     usb_mirror_tail  = usb_mirror_head;
@@ -332,7 +300,6 @@ static void usb_tick(uint32_t now_ms)
     char body[PORTTOOL_REPLY_MAX];
     char line[32];
     uint32_t n;
-    uint32_t kbps;
     uint8_t st;
 
     /* Watched every pass, so a re-enumeration between frames is counted. */
@@ -365,36 +332,28 @@ static void usb_tick(uint32_t now_ms)
         PortSdFile_Pump(usb_file_send, now_ms);
     }
 
-    if ((int32_t)(now_ms - usb_due_ms) < 0) {
+    if (!PortTool_Due(&usb_due_ms, now_ms, usb_period_ms)) {
         return;
     }
-    usb_due_ms = now_ms + usb_period_ms;
 
-    /* Only echo gives the host a number to answer, so only echo counts misses. */
+    /* Only echo gives the host a number to answer, so only echo counts misses.
+     * The number goes out on the link under test; the peer returns it
+     * unchanged (DECISIONS.md 18). */
     if (usb_mode == USB_MODE_ECHO) {
         PortTool_EchoTick(&usb_echo);
-    }
-
-    /* Sent on the link under test; the peer returns it unchanged
-     * (DECISIONS.md 18). */
-    if (usb_mode == USB_MODE_ECHO) {
-        n = (uint32_t)snprintf(line, sizeof(line), "%lu\n",
-                               (unsigned long)usb_echo.seq);
+        n = PortTool_EchoLine(&usb_echo, line, sizeof(line));
         (void)usb_send((const uint8_t *)line, (uint16_t)n);
     }
 
-    kbps = (usb_period_ms > 0u) ? ((usb_window_bytes * 8u) / usb_period_ms) : 0u;
-    usb_window_bytes = 0;
-
     n = PortTool_EchoFields(&usb_echo, body, sizeof(body));
-    snprintf(body + n, sizeof(body) - n,
-             " state=%s enum=%lu mode=%s rx_bytes=%lu tx_bytes=%lu"
-             " kbps=%lu busy=%lu drop=%lu",
-             usb_state_name(st), (unsigned long)usb_enum_changes,
-             usb_mode_name(usb_mode),
-             (unsigned long)usb_rx_bytes, (unsigned long)usb_tx_bytes,
-             (unsigned long)kbps, (unsigned long)usb_busy,
-             (unsigned long)usb_drop);
+    PortCmd_Append(body, sizeof(body), &n,
+                   " state=%s enum=%lu mode=%s rx_bytes=%lu tx_bytes=%lu"
+                   " kbps=%lu busy=%lu drop=%lu",
+                   usb_state_name(st), (unsigned long)usb_enum_changes,
+                   usb_words[usb_mode],
+                   (unsigned long)usb_io.rx_bytes, (unsigned long)usb_io.tx_bytes,
+                   (unsigned long)PortTool_StreamKbps(&usb_io, usb_period_ms),
+                   (unsigned long)usb_busy, (unsigned long)usb_drop);
 
     PortTool_Frame("usb", "%s", body);
 }
@@ -402,13 +361,15 @@ static void usb_tick(uint32_t now_ms)
 static void usb_caps(char *out, uint32_t out_len)
 {
     snprintf(out, out_len, "mode=%s period=%lu",
-             usb_mode_name(usb_mode), (unsigned long)usb_period_ms);
+             usb_words[usb_mode], (unsigned long)usb_period_ms);
 }
 
 static void usb_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "mode:echo|sink|source|info|mirror|file period:%lu..",
-             (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char modes[48];
+
+    PortCmd_FormatWords(usb_words, USB_WORDS, "|", "|", modes, sizeof(modes));
+    snprintf(out, out_len, "mode:%s period:%lu..", modes, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 porttool_port_t porttool_usb = {

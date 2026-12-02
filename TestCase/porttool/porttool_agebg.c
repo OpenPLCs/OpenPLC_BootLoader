@@ -530,20 +530,18 @@ static struct {
 
 #if !PORTTOOL_HOST_TEST
 
-extern porttool_port_t  porttool_eth;   /* porttool_eth.c */
 extern lan8742_Object_t LAN8742;        /* LWIP/Target/ethernetif.c */
 
 static uint8_t eth_frame[ETH_FRAME_LEN];
 
-/* lwIP comes up only through the eth session, which owns the once-only
- * MX_LWIP_Init; PortEth_Poll then keeps the link handling running. */
+/* PortEth_LwipUp owns the once-only MX_LWIP_Init; PortEth_Poll then keeps the
+ * link handling running. */
 static int eth_lwip_up(void)
 {
     char err[PORTTOOL_REPLY_MAX];
 
     if (netif_default == NULL) {
-        (void)porttool_eth.start("", err, sizeof(err));
-        porttool_eth.stop();
+        (void)PortEth_LwipUp(err, sizeof(err));
     }
     return netif_default != NULL && LAN8742.Is_Initialized;
 }

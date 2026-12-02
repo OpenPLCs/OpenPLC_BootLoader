@@ -20,7 +20,7 @@
 
 #if PORTTOOL_ENABLE
 
-#define PORTTOOL_VERSION "0.18.15"
+#define PORTTOOL_VERSION "0.18.17"
 
 /* Each porttool_<name>.c defines one of these. */
 extern porttool_port_t porttool_ain;
@@ -264,6 +264,55 @@ uint32_t PortTool_EchoFields(const porttool_echo_t *e, char *out, uint32_t out_l
                      (unsigned long)e->seq, (unsigned long)e->rx,
                      (unsigned long)e->miss);
     return (w < 0) ? 0U : (uint32_t)w;
+}
+
+uint32_t PortTool_EchoNext(porttool_echo_t *e, char *out, uint32_t out_len)
+{
+    PortTool_EchoTick(e);
+    return PortTool_EchoFields(e, out, out_len);
+}
+
+uint32_t PortTool_EchoLine(const porttool_echo_t *e, char *out, uint32_t out_len)
+{
+    int w = snprintf(out, out_len, "%lu\n", (unsigned long)e->seq);
+    return (w < 0) ? 0U : (uint32_t)w;
+}
+
+int PortTool_Due(uint32_t *due_ms, uint32_t now_ms, uint32_t period_ms)
+{
+    if ((int32_t)(now_ms - *due_ms) < 0) {
+        return 0;
+    }
+    *due_ms = now_ms + period_ms;
+    return 1;
+}
+
+static const uint32_t porttool_bauds[PORTTOOL_BAUDS_RS232] = {
+    9600U, 19200U, 38400U, 57600U, 115200U, 230400U,
+};
+
+int PortTool_BaudOk(uint32_t baud, uint32_t n_bauds)
+{
+    for (uint32_t i = 0; i < n_bauds && i < PORTTOOL_BAUDS_RS232; i++) {
+        if (porttool_bauds[i] == baud) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void PortTool_BaudList(uint32_t n_bauds, const char *sep, char *out, uint32_t out_len)
+{
+    uint32_t n = 0;
+
+    if (out_len == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    for (uint32_t i = 0; i < n_bauds && i < PORTTOOL_BAUDS_RS232; i++) {
+        PortCmd_Append(out, out_len, &n, "%s%lu", (i == 0U) ? "" : sep,
+                       (unsigned long)porttool_bauds[i]);
+    }
 }
 
 void PortTool_EchoScan(porttool_echo_t *e, porttool_numscan_t *s,
@@ -535,7 +584,7 @@ static void cmd_echo(const char *rest)
         return;
     }
 
-    p->echo(v);
+    PortTool_EchoGot(p->echo, v);
     printf("OK echo %s %lu\r\n", p->name, (unsigned long)v);
 }
 

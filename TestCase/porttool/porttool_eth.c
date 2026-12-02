@@ -1,7 +1,7 @@
 // porttool_eth.c
 //
 // Ethernet session: a TCP server on the RJ45. Starting it is what brings lwIP
-// up (eth_lwip_up). eth.link, on the same caps row, reads the PHY over MDIO
+// up (PortEth_LwipUp). eth.link, on the same caps row, reads the PHY over MDIO
 // only and needs no stack (DECISIONS.md 28).
 //
 // Parameters:
@@ -66,6 +66,10 @@ typedef enum {
     ETH_MODE_FILE,
 } eth_mode_t;
 
+/* Indexed by eth_mode_t. */
+static const char *const eth_words[] = { "echo", "sink", "source", "mirror", "file" };
+#define ETH_WORDS (sizeof(eth_words) / sizeof(eth_words[0]))
+
 static eth_mode_t eth_mode = ETH_MODE_ECHO;
 static uint32_t   eth_port = ETH_PORT_DEF;
 static uint32_t   eth_period_ms = ETH_PERIOD_DEF_MS;
@@ -77,9 +81,7 @@ static ip4_addr_t eth_static_addr;
 
 static int eth_lwip_started;    /* MX_LWIP_Init has run - it may only run once */
 
-static uint32_t eth_rx_bytes;
-static uint32_t eth_tx_bytes;
-static uint32_t eth_window_bytes;  /* bytes moved since the last frame */
+static porttool_stream_t eth_io;
 static uint32_t eth_drop;
 
 /* Mirror backlog. Bytes held here are not yet tcp_recved, so the advertised
@@ -91,17 +93,6 @@ static porttool_echo_t eth_echo;
 
 /* What source mode pushes; only the rate matters. */
 static const char eth_filler[256] = { 0 };
-
-static const char *eth_mode_name(eth_mode_t m)
-{
-    switch (m) {
-    case ETH_MODE_SINK:   return "sink";
-    case ETH_MODE_SOURCE: return "source";
-    case ETH_MODE_MIRROR: return "mirror";
-    case ETH_MODE_FILE:   return "file";
-    default:              return "echo";
-    }
-}
 
 static void eth_take_echo(const uint8_t *data, uint16_t len)
 {
@@ -155,7 +146,7 @@ static void eth_mirror_drain(void)
     }
     tcp_output(eth_client_pcb);
     tcp_recved(eth_client_pcb, n);
-    eth_tx_bytes += n;
+    PortTool_StreamTx(&eth_io, n);
     eth_mirror_len -= n;
     memmove(eth_mirror_buf, eth_mirror_buf + n, eth_mirror_len);
 }
@@ -177,8 +168,7 @@ static err_t eth_recv_cb(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
         return ERR_OK;
     }
 
-    eth_rx_bytes     += p->tot_len;
-    eth_window_bytes += p->tot_len;
+    PortTool_StreamRx(&eth_io, p->tot_len);
 
     /* Only echo parses the payload; sink only counts, to measure the rate. */
     if (eth_mode == ETH_MODE_ECHO) {
@@ -245,7 +235,7 @@ static err_t eth_accept_cb(void *arg, struct tcp_pcb *pcb, err_t err)
 
 /* Brings the stack up once, then applies the addressing. A static address is
  * set after MX_LWIP_Init (which starts DHCP), so the CubeMX code stays as is. */
-static int eth_lwip_up(char *err, uint32_t err_len)
+int PortEth_LwipUp(char *err, uint32_t err_len)
 {
     if (!eth_lwip_started) {
         MX_LWIP_Init();
@@ -340,22 +330,15 @@ static int eth_apply(const char *args, char *err, uint32_t err_len)
     char probe[64];
     uint32_t v;
 
-    eth_mode_t want_mode   = eth_mode;
+    uint32_t   want_mode   = (uint32_t)eth_mode;
     uint32_t   want_port   = eth_port;
     uint32_t   want_period = eth_period_ms;
     int        want_static = eth_static;
     ip4_addr_t want_addr   = eth_static_addr;
 
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if      (strcmp(probe, "echo")   == 0) { want_mode = ETH_MODE_ECHO; }
-        else if (strcmp(probe, "sink")   == 0) { want_mode = ETH_MODE_SINK; }
-        else if (strcmp(probe, "source") == 0) { want_mode = ETH_MODE_SOURCE; }
-        else if (strcmp(probe, "mirror") == 0) { want_mode = ETH_MODE_MIRROR; }
-        else if (strcmp(probe, "file")   == 0) { want_mode = ETH_MODE_FILE; }
-        else {
-            snprintf(err, err_len, "mode=\"%s\" must be echo, sink, source, mirror or file", probe);
-            return 0;
-        }
+    if (!PortCmd_GetChoice(args, "mode", eth_words, ETH_WORDS, "must be", &want_mode,
+                           err, err_len)) {
+        return 0;
     }
 
     if (PortCmd_GetStr(args, "port", probe, sizeof(probe))) {
@@ -379,15 +362,11 @@ static int eth_apply(const char *args, char *err, uint32_t err_len)
         }
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
-    eth_mode        = want_mode;
+    eth_mode        = (eth_mode_t)want_mode;
     eth_port        = want_port;
     eth_period_ms   = want_period;
     eth_static      = want_static;
@@ -400,7 +379,7 @@ static int eth_start(const char *args, char *err, uint32_t err_len)
     if (!eth_apply(args, err, err_len)) {
         return 0;
     }
-    if (!eth_lwip_up(err, err_len)) {
+    if (!PortEth_LwipUp(err, err_len)) {
         return 0;
     }
     if (!eth_listen(err, err_len)) {
@@ -408,9 +387,7 @@ static int eth_start(const char *args, char *err, uint32_t err_len)
     }
 
     PortTool_EchoReset(&eth_echo);
-    eth_rx_bytes     = 0;
-    eth_tx_bytes     = 0;
-    eth_window_bytes = 0;
+    PortTool_StreamReset(&eth_io);
     eth_drop         = 0;
     eth_mirror_len   = 0;
     eth_due_ms       = HAL_GetTick();
@@ -425,7 +402,7 @@ static int eth_set(const char *args, char *err, uint32_t err_len)
         return 0;
     }
     /* A changed address or port is acted on, not just recorded. */
-    if (!eth_lwip_up(err, err_len)) {
+    if (!PortEth_LwipUp(err, err_len)) {
         return 0;
     }
     if ((eth_port != was_port) && !eth_listen(err, err_len)) {
@@ -475,8 +452,7 @@ static uint32_t eth_file_send(const uint8_t *data, uint32_t len)
         return 0;
     }
     tcp_output(eth_client_pcb);
-    eth_tx_bytes     += len;
-    eth_window_bytes += len;
+    PortTool_StreamTx(&eth_io, len);
     return len;
 }
 
@@ -497,8 +473,7 @@ static void eth_pump(void)
         if (tcp_write(eth_client_pcb, eth_filler, n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
             break;
         }
-        eth_tx_bytes     += n;
-        eth_window_bytes += n;
+        PortTool_StreamTx(&eth_io, n);
     }
     tcp_output(eth_client_pcb);
 }
@@ -508,7 +483,6 @@ static void eth_tick(uint32_t now_ms)
     char body[PORTTOOL_REPLY_MAX];
     char line[32];
     uint32_t n;
-    uint32_t kbps;
     int link;
 
     if (eth_mode == ETH_MODE_SOURCE) {
@@ -521,49 +495,40 @@ static void eth_tick(uint32_t now_ms)
         PortSdFile_Pump(eth_file_send, now_ms);
     }
 
-    if ((int32_t)(now_ms - eth_due_ms) < 0) {
+    if (!PortTool_Due(&eth_due_ms, now_ms, eth_period_ms)) {
         return;
     }
-    eth_due_ms = now_ms + eth_period_ms;
 
-    /* Only echo gives the peer a number to answer, so only echo counts misses. */
+    /* Only echo gives the peer a number to answer, so only echo counts misses.
+     * The number goes out on the link under test; the peer returns it
+     * unchanged (DECISIONS.md 18). */
     if (eth_mode == ETH_MODE_ECHO) {
         PortTool_EchoTick(&eth_echo);
     }
-
-    /* Sent on the link under test; the peer returns it unchanged
-     * (DECISIONS.md 18). */
     if ((eth_mode == ETH_MODE_ECHO) && (eth_client_pcb != NULL)) {
-        n = (uint32_t)snprintf(line, sizeof(line), "%lu\n",
-                               (unsigned long)eth_echo.seq);
+        n = PortTool_EchoLine(&eth_echo, line, sizeof(line));
         if (tcp_write(eth_client_pcb, line, (u16_t)n, TCP_WRITE_FLAG_COPY) == ERR_OK) {
             tcp_output(eth_client_pcb);
-            eth_tx_bytes += n;
+            PortTool_StreamTx(&eth_io, n);
         }
     }
-
-    /* Rate over the period just ended, in kilobits per second. */
-    kbps = (eth_period_ms > 0U)
-         ? ((eth_window_bytes * 8U) / eth_period_ms)
-         : 0U;
-    eth_window_bytes = 0;
 
     link = (netif_default != NULL) && netif_is_link_up(netif_default);
 
     n = PortTool_EchoFields(&eth_echo, body, sizeof(body));
-    snprintf(body + n, sizeof(body) - n,
-             " ip=%s link=%d conn=%d mode=%s port=%lu"
-             " rx_bytes=%lu tx_bytes=%lu kbps=%lu drop=%lu",
-             (netif_default != NULL) ? ip4addr_ntoa(netif_ip4_addr(netif_default))
-                                     : "0.0.0.0",
-             link,
-             (eth_client_pcb != NULL),
-             eth_mode_name(eth_mode),
-             (unsigned long)eth_port,
-             (unsigned long)eth_rx_bytes,
-             (unsigned long)eth_tx_bytes,
-             (unsigned long)kbps,
-             (unsigned long)eth_drop);
+    PortCmd_Append(body, sizeof(body), &n,
+                   " ip=%s link=%d conn=%d mode=%s port=%lu"
+                   " rx_bytes=%lu tx_bytes=%lu kbps=%lu drop=%lu",
+                   (netif_default != NULL) ? ip4addr_ntoa(netif_ip4_addr(netif_default))
+                                           : "0.0.0.0",
+                   link,
+                   (eth_client_pcb != NULL),
+                   eth_words[eth_mode],
+                   (unsigned long)eth_port,
+                   (unsigned long)eth_io.rx_bytes,
+                   (unsigned long)eth_io.tx_bytes,
+                   (unsigned long)PortTool_StreamKbps(&eth_io, eth_period_ms),
+                   (unsigned long)eth_drop);
 
     PortTool_Frame("eth", "%s", body);
 }
@@ -579,15 +544,18 @@ static void eth_caps(char *out, uint32_t out_len)
     }
 
     snprintf(out, out_len, "mode=%s port=%lu ip=%s period=%lu",
-             eth_mode_name(eth_mode), (unsigned long)eth_port, addr,
+             eth_words[eth_mode], (unsigned long)eth_port, addr,
              (unsigned long)eth_period_ms);
 }
 
 static void eth_limits(char *out, uint32_t out_len)
 {
     /* ip= is left out: "dhcp or a dotted address" fits no spec shape. */
-    snprintf(out, out_len, "mode:echo|sink|source|mirror|file port:1..65535 period:%lu..",
-             (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char modes[48];
+
+    PortCmd_FormatWords(eth_words, ETH_WORDS, "|", "|", modes, sizeof(modes));
+    snprintf(out, out_len, "mode:%s port:1..65535 period:%lu..",
+             modes, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 /* Serviced whether or not a session runs, so DHCP and ARP keep the address. */

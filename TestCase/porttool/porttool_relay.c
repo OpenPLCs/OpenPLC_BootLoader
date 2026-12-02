@@ -32,7 +32,6 @@
 #include "main.h"
 #include "relay.h"
 #include <stdio.h>
-#include <string.h>
 
 #if PORTTOOL_ENABLE
 
@@ -61,10 +60,9 @@ static int          relay_inited;
  * no contact read-back, so it is never a verdict on the relays. */
 static porttool_echo_t relay_echo;
 
-static void relay_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&relay_echo, value);
-}
+/* Indexed by relay_mode_t. */
+static const char *const relay_words[] = { "hold", "cycle" };
+#define RELAY_WORDS (sizeof(relay_words) / sizeof(relay_words[0]))
 
 static void relay_drive(void)
 {
@@ -105,11 +103,10 @@ static int relay_get_vals(const char *args, const char *key, uint32_t lo, uint32
 {
     char probe[96];
     char range[40];
-    uint32_t tmp[RELAY_COUNT];
-    uint32_t touched = 0U;
-    uint32_t v;
+    portcmd_vals_t r = PortCmd_GetVals(args, key, probe, sizeof(probe), RELAY_COUNT,
+                                       lo, hi, vals);
 
-    if (!PortCmd_GetStr(args, key, probe, sizeof(probe))) {
+    if (r == PORTCMD_VALS_OK) {
         return 1;
     }
     if (hi == 0xFFFFFFFFU) {
@@ -117,33 +114,14 @@ static int relay_get_vals(const char *args, const char *key, uint32_t lo, uint32
     } else {
         snprintf(range, sizeof(range), "%lu..%lu%s", (unsigned long)lo, (unsigned long)hi, unit);
     }
-    for (uint32_t i = 0; i < RELAY_COUNT; i++) {
-        tmp[i] = vals[i];
-    }
-    if (strchr(probe, ':') != NULL) {
-        int ok = PortCmd_GetPairs(args, key, RELAY_COUNT, hi, tmp, &touched);
-        for (uint32_t i = 0; ok && i < RELAY_COUNT; i++) {
-            if ((touched & (1U << i)) != 0U && tmp[i] < lo) { ok = 0; }
-        }
-        if (!ok) {
-            /* The value is not echoed: six pairs would not fit the reply. */
-            snprintf(err, err_len, "%s= must be like 1:%lu,2:%lu - relays 1..%d once each, %s",
-                     key, (unsigned long)lo, (unsigned long)lo, RELAY_COUNT, range);
-            return 0;
-        }
+    if (r == PORTCMD_VALS_BAD_PAIRS) {
+        /* The value is not echoed: six pairs would not fit the reply. */
+        snprintf(err, err_len, "%s= must be like 1:%lu,2:%lu - relays 1..%d once each, %s",
+                 key, (unsigned long)lo, (unsigned long)lo, RELAY_COUNT, range);
     } else {
-        if (!PortCmd_GetU32(args, key, &v) || v < lo || v > hi) {
-            snprintf(err, err_len, "%s=\"%s\" must be %s", key, probe, range);
-            return 0;
-        }
-        for (uint32_t i = 0; i < RELAY_COUNT; i++) {
-            tmp[i] = v;
-        }
+        snprintf(err, err_len, "%s=\"%s\" must be %s", key, probe, range);
     }
-    for (uint32_t i = 0; i < RELAY_COUNT; i++) {
-        vals[i] = tmp[i];
-    }
-    return 1;
+    return 0;
 }
 
 /* Everything is parsed into locals and committed only once the whole line is
@@ -151,10 +129,9 @@ static int relay_get_vals(const char *args, const char *key, uint32_t lo, uint32
 static int relay_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[64];
-    uint32_t v;
 
     uint32_t     want_mask = relay_mask;
-    relay_mode_t want_mode = relay_mode;
+    uint32_t     want_mode = (uint32_t)relay_mode;
     uint32_t     want_on[RELAY_COUNT];
     uint32_t     want_close[RELAY_COUNT];
     uint32_t     want_open[RELAY_COUNT];
@@ -167,43 +144,24 @@ static int relay_apply(const char *args, char *err, uint32_t err_len)
         want_count[i] = relay_count[i];
     }
 
-    if (PortCmd_GetStr(args, "ch", probe, sizeof(probe))) {
-        if (!PortCmd_GetMask(args, "ch", RELAY_COUNT, &v) || v == 0U) {
-            snprintf(err, err_len, "ch=\"%s\" must be channels 1..%d separated by commas",
-                     probe, RELAY_COUNT);
-            return 0;
-        }
-        want_mask = v;
+    if (!PortCmd_GetChannels(args, probe, sizeof(probe), RELAY_COUNT, &want_mask,
+                             err, err_len) ||
+        !PortCmd_GetChoice(args, "mode", relay_words, RELAY_WORDS, "is not", &want_mode,
+                           err, err_len)) {
+        return 0;
     }
 
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if (strcmp(probe, "hold") == 0) {
-            want_mode = RELAY_MODE_HOLD;
-        } else if (strcmp(probe, "cycle") == 0) {
-            want_mode = RELAY_MODE_CYCLE;
-        } else {
-            snprintf(err, err_len, "mode=\"%s\" is not hold or cycle", probe);
-            return 0;
-        }
-    }
-
-    if (PortCmd_GetStr(args, "on", probe, sizeof(probe))) {
-        if (strchr(probe, ':') != NULL) {
-            if (!PortCmd_GetPairs(args, "on", RELAY_COUNT, 1U, want_on, NULL)) {
-                snprintf(err, err_len,
-                         "on=\"%s\" must be like 1:1,2:0 - relays 1..%d, level 0 or 1, "
-                         "each relay named at most once", probe, RELAY_COUNT);
-                return 0;
-            }
-        } else {
-            if (!PortCmd_GetU32(args, "on", &v) || v > 1U) {
-                snprintf(err, err_len, "on=\"%s\" is not 0 or 1", probe);
-                return 0;
-            }
-            for (uint32_t i = 0; i < RELAY_COUNT; i++) {
-                want_on[i] = v;
-            }
-        }
+    switch (PortCmd_GetVals(args, "on", probe, sizeof(probe), RELAY_COUNT, 0U, 1U, want_on)) {
+    case PORTCMD_VALS_BAD_PAIRS:
+        snprintf(err, err_len,
+                 "on=\"%s\" must be like 1:1,2:0 - relays 1..%d, level 0 or 1, "
+                 "each relay named at most once", probe, RELAY_COUNT);
+        return 0;
+    case PORTCMD_VALS_BAD_ONE:
+        snprintf(err, err_len, "on=\"%s\" is not 0 or 1", probe);
+        return 0;
+    default:
+        break;
     }
 
     /* Refused rather than clamped: a cycle count run at a time nobody asked
@@ -215,7 +173,7 @@ static int relay_apply(const char *args, char *err, uint32_t err_len)
     }
 
     relay_mask = want_mask;
-    relay_mode = want_mode;
+    relay_mode = (relay_mode_t)want_mode;
     for (uint32_t i = 0; i < RELAY_COUNT; i++) {
         relay_on[i]       = want_on[i];
         relay_close_ms[i] = want_close[i];
@@ -309,30 +267,24 @@ static void relay_tick(uint32_t now_ms)
         if (!relay_cycle_step(now_ms) && !send) {
             return;
         }
-    } else {
-        if ((int32_t)(now_ms - relay_due_ms) < 0) {
-            return;
-        }
-        relay_due_ms = now_ms + RELAY_HOLD_FRAME_MS;
+    } else if (!PortTool_Due(&relay_due_ms, now_ms, RELAY_HOLD_FRAME_MS)) {
+        return;
     }
 
     /* Six relays at their widest fit PORTTOOL_REPLY_MAX: 164 bytes of body. */
-    PortTool_EchoTick(&relay_echo);
-    n = PortTool_EchoFields(&relay_echo, body, sizeof(body));
-    n += (uint32_t)snprintf(body + n, sizeof(body) - n, " mode=%s", cycle ? "cycle" : "hold");
-    for (uint32_t i = 0; i < RELAY_COUNT && n < sizeof(body); i++) {
+    n = PortTool_EchoNext(&relay_echo, body, sizeof(body));
+    PortCmd_Append(body, sizeof(body), &n, " mode=%s", relay_words[relay_mode]);
+    for (uint32_t i = 0; i < RELAY_COUNT; i++) {
         if ((relay_mask & (1U << i)) == 0U) { continue; }
-        int w = cycle
-            ? snprintf(body + n, sizeof(body) - n, " ch%lu=%lu n%lu=%lu",
-                       (unsigned long)(i + 1U), (unsigned long)relay_on[i],
-                       (unsigned long)(i + 1U), (unsigned long)relay_n[i])
-            : snprintf(body + n, sizeof(body) - n, " ch%lu=%lu",
+        PortCmd_Append(body, sizeof(body), &n, " ch%lu=%lu",
                        (unsigned long)(i + 1U), (unsigned long)relay_on[i]);
-        if (w < 0) { break; }
-        n += (uint32_t)w;
+        if (cycle) {
+            PortCmd_Append(body, sizeof(body), &n, " n%lu=%lu",
+                           (unsigned long)(i + 1U), (unsigned long)relay_n[i]);
+        }
     }
-    if (cycle && n < sizeof(body)) {
-        (void)snprintf(body + n, sizeof(body) - n, " done=%d",
+    if (cycle) {
+        PortCmd_Append(body, sizeof(body), &n, " done=%d",
                        (relay_finished & relay_mask) == relay_mask ? 1 : 0);
     }
 
@@ -363,8 +315,7 @@ static void relay_caps(char *out, uint32_t out_len)
 
     PortCmd_FormatMask(relay_mask, RELAY_COUNT, sel, sizeof(sel));
     PortCmd_FormatPairs(relay_on, relay_mask, RELAY_COUNT, on, sizeof(on));
-    w = snprintf(out, out_len, "ch=%s mode=%s on=%s",
-                 sel, (relay_mode == RELAY_MODE_CYCLE) ? "cycle" : "hold", on);
+    w = snprintf(out, out_len, "ch=%s mode=%s on=%s", sel, relay_words[relay_mode], on);
     if (w > 0 && (uint32_t)w < out_len &&
         relay_same(relay_close_ms, &c) && relay_same(relay_open_ms, &o) && relay_same(relay_count, &n)) {
         snprintf(out + w, out_len - (uint32_t)w, " close=%lu open=%lu count=%lu",
@@ -374,8 +325,11 @@ static void relay_caps(char *out, uint32_t out_len)
 
 static void relay_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "ch:1..%u mode:hold|cycle on:0..1 close:%lu.. open:%lu.. count:1..%lu",
-             (unsigned)RELAY_COUNT, (unsigned long)RELAY_HOLD_MIN_MS,
+    char modes[32];
+
+    PortCmd_FormatWords(relay_words, RELAY_WORDS, "|", "|", modes, sizeof(modes));
+    snprintf(out, out_len, "ch:1..%u mode:%s on:0..1 close:%lu.. open:%lu.. count:1..%lu",
+             (unsigned)RELAY_COUNT, modes, (unsigned long)RELAY_HOLD_MIN_MS,
              (unsigned long)RELAY_HOLD_MIN_MS, (unsigned long)RELAY_COUNT_MAX);
 }
 
@@ -394,7 +348,7 @@ porttool_port_t porttool_relay = {
     .set      = relay_set,
     .stop     = relay_stop,
     .tick     = relay_tick,
-    .echo     = relay_echo_got,
+    .echo     = &relay_echo,
     .caps     = relay_caps,
     .limits   = relay_limits,
 };

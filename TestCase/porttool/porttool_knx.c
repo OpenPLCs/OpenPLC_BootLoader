@@ -58,6 +58,10 @@ typedef enum {
     KNX_MODE_FRAMES
 } knx_mode_t;
 
+/* Indexed by knx_mode_t. */
+static const char *const knx_words[] = { "loopback", "listen", "frames" };
+#define KNX_WORDS (sizeof(knx_words) / sizeof(knx_words[0]))
+
 static knx_mode_t knx_mode = KNX_MODE_LOOPBACK;
 static uint32_t knx_period_ms = 1000u;
 static uint32_t knx_due_ms;
@@ -147,9 +151,8 @@ static void knx_ia_text(uint16_t a, char *out, uint32_t out_len)
 static int knx_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[64];
-    uint32_t v;
 
-    knx_mode_t want_mode   = knx_mode;
+    uint32_t   want_mode   = (uint32_t)knx_mode;
     uint32_t   want_period = knx_period_ms;
     uint16_t   want_ga     = knx_ga;
     int        want_ga_set = knx_ga_set;
@@ -157,23 +160,10 @@ static int knx_apply(const char *args, char *err, uint32_t err_len)
     int        want_toggle = knx_val_toggle;
     uint8_t    want_val    = knx_val;
 
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if      (strcmp(probe, "loopback") == 0) { want_mode = KNX_MODE_LOOPBACK; }
-        else if (strcmp(probe, "listen")   == 0) { want_mode = KNX_MODE_LISTEN; }
-        else if (strcmp(probe, "frames")   == 0) { want_mode = KNX_MODE_FRAMES; }
-        else {
-            snprintf(err, err_len,
-                     "mode=\"%s\" must be loopback, listen or frames", probe);
-            return 0;
-        }
-    }
-
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetChoice(args, "mode", knx_words, KNX_WORDS, "must be", &want_mode,
+                           err, err_len) ||
+        !PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     if (PortCmd_GetStr(args, "ga", probe, sizeof(probe))) {
@@ -210,7 +200,7 @@ static int knx_apply(const char *args, char *err, uint32_t err_len)
         }
     }
 
-    knx_mode       = want_mode;
+    knx_mode       = (knx_mode_t)want_mode;
     knx_period_ms  = want_period;
     knx_ga         = want_ga;
     knx_ga_set     = want_ga_set;
@@ -265,17 +255,15 @@ static void knx_send_write(uint16_t ga, uint8_t val)
     if (sent != 0u) {
         char line[PORTTOOL_REPLY_MAX];
         char addr[16];
-        uint32_t k;
+        uint32_t k = 0;
 
         knx_tx_frames++;
         knx_ga_text(ga, addr, sizeof(addr));
-        k = (uint32_t)snprintf(line, sizeof(line),
-                               "n=%u dst=%s val=%u idle=%u raw=",
-                               (unsigned)sent, addr, (unsigned)val,
-                               (unsigned)idle);
+        PortCmd_Append(line, sizeof(line), &k, "n=%u dst=%s val=%u idle=%u raw=",
+                       (unsigned)sent, addr, (unsigned)val, (unsigned)idle);
         for (uint8_t i = 0; i < sent; i++) {
-            k += (uint32_t)snprintf(line + k, sizeof(line) - k, "%s%02X",
-                                    (i == 0u) ? "" : ".", (unsigned)f[i]);
+            PortCmd_Append(line, sizeof(line), &k, "%s%02X",
+                           (i == 0u) ? "" : ".", (unsigned)f[i]);
         }
         PortTool_Frame("knx.tx", "%s", line);
     }
@@ -369,10 +357,9 @@ static void knx_report_rx(const uint8_t *f, uint8_t n, uint8_t which)
         return;
     }
 
-    k += (uint32_t)snprintf(body + k, sizeof(body) - k, "n=%u crc=%s",
-                            (unsigned)n,
-                            (which == KNX_FRAME_CRC_RAW) ? "raw"
-                          : (which == KNX_FRAME_CRC_INV) ? "inv" : "bad");
+    PortCmd_Append(body, sizeof(body), &k, "n=%u crc=%s", (unsigned)n,
+                   (which == KNX_FRAME_CRC_RAW) ? "raw"
+                 : (which == KNX_FRAME_CRC_INV) ? "inv" : "bad");
 
     /* Octet 5 bit 7: group or individual destination; octet 7: GroupValueWrite
      * plus a 6-bit value. knx_frame_report() in KNX/knx_test.c unpacks the
@@ -382,28 +369,27 @@ static void knx_report_rx(const uint8_t *f, uint8_t n, uint8_t which)
         uint16_t da = (uint16_t)(((uint16_t)d[3] << 8) | d[4]);
 
         knx_ia_text(sa, addr, sizeof(addr));
-        k += (uint32_t)snprintf(body + k, sizeof(body) - k, " src=%s", addr);
+        PortCmd_Append(body, sizeof(body), &k, " src=%s", addr);
 
         if ((d[5] & 0x80u) != 0u) { knx_ga_text(da, addr, sizeof(addr)); }
         else                      { knx_ia_text(da, addr, sizeof(addr)); }
-        k += (uint32_t)snprintf(body + k, sizeof(body) - k, " dst=%s", addr);
+        PortCmd_Append(body, sizeof(body), &k, " dst=%s", addr);
 
         if ((d[7] & 0xC0u) == 0x80u) {
-            k += (uint32_t)snprintf(body + k, sizeof(body) - k,
-                                    " apci=gvwrite val=%u",
-                                    (unsigned)(d[7] & 0x3Fu));
+            PortCmd_Append(body, sizeof(body), &k, " apci=gvwrite val=%u",
+                           (unsigned)(d[7] & 0x3Fu));
         }
     }
 
-    k += (uint32_t)snprintf(body + k, sizeof(body) - k, " raw=");
+    PortCmd_Append(body, sizeof(body), &k, " raw=");
     for (uint8_t i = 0; i < n; i++) {
-        k += (uint32_t)snprintf(body + k, sizeof(body) - k, "%s%02X",
-                                (i == 0u) ? "" : ".", (unsigned)f[i]);
+        PortCmd_Append(body, sizeof(body), &k, "%s%02X",
+                       (i == 0u) ? "" : ".", (unsigned)f[i]);
     }
-    k += (uint32_t)snprintf(body + k, sizeof(body) - k, " inv=");
+    PortCmd_Append(body, sizeof(body), &k, " inv=");
     for (uint8_t i = 0; i < n; i++) {
-        k += (uint32_t)snprintf(body + k, sizeof(body) - k, "%s%02X",
-                                (i == 0u) ? "" : ".", (unsigned)(uint8_t)~f[i]);
+        PortCmd_Append(body, sizeof(body), &k, "%s%02X",
+                       (i == 0u) ? "" : ".", (unsigned)(uint8_t)~f[i]);
     }
 
     PortTool_Frame("knx.rx", "%s", body);
@@ -476,15 +462,6 @@ static const char *knx_bus_name(uint8_t bus)
     }
 }
 
-static const char *knx_mode_name(knx_mode_t m)
-{
-    switch (m) {
-    case KNX_MODE_LISTEN: return "listen";
-    case KNX_MODE_FRAMES: return "frames";
-    default:              return "loopback";
-    }
-}
-
 static void knx_tick(uint32_t now_ms)
 {
     char body[PORTTOOL_REPLY_MAX];
@@ -493,10 +470,9 @@ static void knx_tick(uint32_t now_ms)
 
     knx_collect();
 
-    if ((int32_t)(now_ms - knx_due_ms) < 0) {
+    if (!PortTool_Due(&knx_due_ms, now_ms, knx_period_ms)) {
         return;
     }
-    knx_due_ms = now_ms + knx_period_ms;
 
     if (knx_mode == KNX_MODE_LOOPBACK) {
         knx_sent_byte = KNX_PATTERN[knx_pattern_i];
@@ -515,10 +491,10 @@ static void knx_tick(uint32_t now_ms)
     KNX_Test_SessionStats(&st);
 
     n = PortTool_EchoFields(&knx_echo, body, sizeof(body));
-    n += (uint32_t) snprintf(body + n, sizeof(body) - n,
+    PortCmd_Append(body, sizeof(body), &n,
                     " mode=%s bus=%s vcc=%u ok=%u idle=%u pulses=%lu dropped=%lu"
                     " chars=%lu bad=%lu mismatch=%lu w_avg=%lu d_avg=%lu quiet_ms=%lu",
-                    knx_mode_name(knx_mode),
+                    knx_words[knx_mode],
                     knx_bus_name(st.bus),
                     (unsigned)st.vcc_ok, (unsigned)st.bus_ok, (unsigned)st.rx_idle,
                     (unsigned long)st.pulses, (unsigned long)st.dropped,
@@ -529,7 +505,7 @@ static void knx_tick(uint32_t now_ms)
 
     /* Frame-mode totals, only in mode=frames. */
     if (knx_mode == KNX_MODE_FRAMES) {
-        (void) snprintf(body + n, sizeof(body) - n,
+        PortCmd_Append(body, sizeof(body), &n,
                         " rx_frames=%lu tx_frames=%lu crc_raw=%lu crc_inv=%lu"
                         " crc_bad=%lu acks=%lu ack_other=%lu partial=%lu",
                         (unsigned long)knx_rx_frames,
@@ -557,7 +533,7 @@ static void knx_caps(char *out, uint32_t out_len)
     }
 
     snprintf(out, out_len, "mode=%s period=%lu ga=%s src=%s val=%s",
-             knx_mode_name(knx_mode), (unsigned long)knx_period_ms, ga, src,
+             knx_words[knx_mode], (unsigned long)knx_period_ms, ga, src,
              knx_val_toggle ? "toggle" : (knx_val ? "1" : "0"));
 }
 
@@ -565,9 +541,11 @@ static void knx_caps(char *out, uint32_t out_len)
  * ip=). */
 static void knx_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "mode:loopback|listen|frames period:%lu.. "
-             "val:toggle|0|1",
-             (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char modes[32];
+
+    PortCmd_FormatWords(knx_words, KNX_WORDS, "|", "|", modes, sizeof(modes));
+    snprintf(out, out_len, "mode:%s period:%lu.. val:toggle|0|1",
+             modes, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 porttool_port_t porttool_knx = {

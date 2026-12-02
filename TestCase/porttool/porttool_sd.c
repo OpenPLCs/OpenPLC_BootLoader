@@ -37,24 +37,11 @@ static uint32_t sd_out;
 /* loop=ctrl: nothing about the card (DECISIONS.md 9). */
 static porttool_echo_t sd_echo;
 
-static void sd_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&sd_echo, value);
-}
-
 static int sd_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[32];
-    uint32_t v;
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        sd_period_ms = PortTool_ClampPeriod(v);
-    }
-    return 1;
+    return PortCmd_GetPeriod(args, probe, sizeof(probe), &sd_period_ms, err, err_len);
 }
 
 static int sd_start(const char *args, char *err, uint32_t err_len)
@@ -97,15 +84,12 @@ static void sd_tick(uint32_t now_ms)
         sd_last = now;
     }
 
-    if ((int32_t)(now_ms - sd_due_ms) < 0) {
+    if (!PortTool_Due(&sd_due_ms, now_ms, sd_period_ms)) {
         return;
     }
-    sd_due_ms = now_ms + sd_period_ms;
 
-    PortTool_EchoTick(&sd_echo);
-    n = PortTool_EchoFields(&sd_echo, body, sizeof(body));
-    (void)snprintf(body + n, sizeof(body) - n,
-                   " detected=%d changes=%lu in=%lu out=%lu",
+    n = PortTool_EchoNext(&sd_echo, body, sizeof(body));
+    PortCmd_Append(body, sizeof(body), &n, " detected=%d changes=%lu in=%lu out=%lu",
                    now, (unsigned long)sd_changes,
                    (unsigned long)sd_in, (unsigned long)sd_out);
 
@@ -135,7 +119,7 @@ porttool_port_t porttool_sd = {
     .set      = sd_set,
     .stop     = sd_stop,
     .tick     = sd_tick,
-    .echo     = sd_echo_got,
+    .echo     = &sd_echo,
     .caps     = sd_caps,
     .limits   = sd_limits,
 };

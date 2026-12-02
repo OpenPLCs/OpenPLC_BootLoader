@@ -59,23 +59,17 @@ static int rs485_apply(const char *args, char *err, uint32_t err_len)
 
     if (PortCmd_GetStr(args, "baud", probe, sizeof(probe))) {
         /* The usual RS485 rates only. */
-        if (!PortCmd_GetU32(args, "baud", &v) ||
-            (v != 9600U && v != 19200U && v != 38400U &&
-             v != 57600U && v != 115200U)) {
-            snprintf(err, err_len,
-                     "baud=\"%s\" must be one of 9600 19200 38400 57600 115200",
-                     probe);
+        if (!PortCmd_GetU32(args, "baud", &v) || !PortTool_BaudOk(v, PORTTOOL_BAUDS_RS485)) {
+            char list[48];
+            PortTool_BaudList(PORTTOOL_BAUDS_RS485, " ", list, sizeof(list));
+            snprintf(err, err_len, "baud=\"%s\" must be one of %s", probe, list);
             return 0;
         }
         want_baud = v;
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     rs485_baud      = want_baud;
@@ -177,16 +171,14 @@ static void rs485_tick(uint32_t now_ms)
 
     rs485_drain();
 
-    if ((int32_t)(now_ms - rs485_due_ms) < 0) {
+    if (!PortTool_Due(&rs485_due_ms, now_ms, rs485_period_ms)) {
         return;
     }
-    rs485_due_ms = now_ms + rs485_period_ms;
 
     PortTool_EchoTick(&rs485_echo);
 
     /* Sent on the pair under test; the other end sends it straight back. */
-    n = (uint32_t)snprintf(out, sizeof(out), "%lu\n",
-                           (unsigned long)rs485_echo.seq);
+    n = PortTool_EchoLine(&rs485_echo, out, sizeof(out));
     (void)PortRs485_Send((const uint8_t *)out, (uint16_t)n);
 
     /* Take the reply here in a bounded spin, so a frame's printf (over 10 ms)
@@ -204,12 +196,11 @@ static void rs485_tick(uint32_t now_ms)
     }
 
     n = PortTool_EchoFields(&rs485_echo, body, sizeof(body));
-    n += (uint32_t)snprintf(body + n, sizeof(body) - n,
-                            " baud=%lu rxbytes=%lu junk=%lu overrun=%lu",
-                            (unsigned long)rs485_baud,
-                            (unsigned long)rs485_rxbytes,
-                            (unsigned long)rs485_junk,
-                            (unsigned long)PortRs485_Overruns());
+    PortCmd_Append(body, sizeof(body), &n, " baud=%lu rxbytes=%lu junk=%lu overrun=%lu",
+                   (unsigned long)rs485_baud,
+                   (unsigned long)rs485_rxbytes,
+                   (unsigned long)rs485_junk,
+                   (unsigned long)PortRs485_Overruns());
 
     PortTool_Frame("rs485", "%s", body);
 }
@@ -222,8 +213,10 @@ static void rs485_caps(char *out, uint32_t out_len)
 
 static void rs485_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "baud:9600|19200|38400|57600|115200 period:%lu..",
-             (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char list[48];
+
+    PortTool_BaudList(PORTTOOL_BAUDS_RS485, "|", list, sizeof(list));
+    snprintf(out, out_len, "baud:%s period:%lu..", list, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 porttool_port_t porttool_rs485 = {

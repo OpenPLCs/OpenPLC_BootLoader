@@ -5,6 +5,7 @@
 // Parameters:
 //   ch=1,5        which of the eight to drive          (default: all)
 //   mode=hold     hold each duty, or blink             (default hold)
+//   mode=1:hold,3:blink  or a mode per channel, hold or blink (decision 206)
 //   mode=quad     quadrature bursts on four pairs, see below
 //   cycles=100    quad only: cycles per pair, then stop (default 100)
 //   res=8         duty resolution in bits, 1..16, shared by all eight (default 8)
@@ -16,6 +17,7 @@
 //
 // Frame:
 //   !dout t=48213 seq=1 rx=0 miss=0 mode=hold res=8 tick=256000 ch1=51 ch5=191
+//   !dout t=48213 seq=1 rx=0 miss=0 mode=1:hold,5:blink res=8 tick=256000 ch1=51 ch5=0
 //   !dout t=48213 seq=1 rx=0 miss=0 mode=quad cycles=100 sent=400 done=1
 //
 // duty is a raw count, as in analogWrite, not rescaled when res changes
@@ -26,7 +28,9 @@
 // independent of frequency). tick= is the shared interrupt rate: fastest
 // channel times 2^res.
 //
-// mode=blink: one cable A03-A10 to D02-D09 makes DI visibly follow DO.
+// mode=blink: one cable A03-A10 to D02-D09 makes DI visibly follow DO. mode=
+// names one word for all eight or one per channel; the frame's mode= is one
+// word while the selected channels agree, the per-channel list otherwise.
 //
 // mode=quad feeds the far board's DI encoders (decision 107): DO(2n-1)/DO(2n)
 // are A/B of encoder n, all four pairs at 100 Hz, B a quarter period ahead (far
@@ -44,7 +48,10 @@
 
 #if PORTTOOL_ENABLE
 
-typedef enum { DOUT_MODE_HOLD = 0, DOUT_MODE_BLINK, DOUT_MODE_QUAD } dout_mode_t;
+/* hold or blink is per channel (dout_blink); quad drives all eight. */
+typedef enum { DOUT_MODE_HOLD = 0, DOUT_MODE_QUAD } dout_mode_t;
+
+static const char *const dout_words[] = { "hold", "blink" };
 
 #define DOUT_QUAD_CYCLES_DEF 100U
 #define DOUT_QUAD_CYCLES_MAX 10000U
@@ -54,6 +61,7 @@ typedef enum { DOUT_MODE_HOLD = 0, DOUT_MODE_BLINK, DOUT_MODE_QUAD } dout_mode_t
 
 static uint32_t    dout_mask = (1U << PORT_DOUT_COUNT) - 1U;
 static dout_mode_t dout_mode = DOUT_MODE_HOLD;
+static uint32_t    dout_blink;        /* channels that blink */
 static uint32_t    dout_res  = PORT_DOUT_RES_DEF;
 static uint32_t    dout_duty[PORT_DOUT_COUNT];
 /* Not zero: caps is read before any session starts, and 0 Hz is below the
@@ -67,7 +75,7 @@ static uint32_t    dout_freq_hz[PORT_DOUT_COUNT] = {
 };
 static uint32_t    dout_period_ms = 1000U;
 static uint32_t    dout_due_ms;
-static int         dout_dark;         /* blink phase: driving 0 rather than duty */
+static int         dout_dark;         /* blink phase: blinking ones drive 0 rather than duty */
 static int         dout_inited;
 static uint32_t    dout_cycles = DOUT_QUAD_CYCLES_DEF;
 static uint32_t    dout_sent;         /* quad: edges sent per pair */
@@ -77,11 +85,6 @@ static int         dout_report_now;   /* quad: the burst just ended, frame now *
 /* loop=ctrl: says the control loop is alive, nothing about the outputs
  * (DECISIONS.md 9). */
 static porttool_echo_t dout_echo;
-
-static void dout_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&dout_echo, value);
-}
 
 /* Edge k of a cycle as (A,B): 00, 01, 11, 10 - the order the DI decoder
  * counts up (porttool_din.c, din_quad_step). */
@@ -96,8 +99,14 @@ static void dout_quad_drive(uint32_t edge)
     }
 }
 
+/* What output i drives now: 0 in the dark half when it blinks. */
+static uint32_t dout_now(int i)
+{
+    return (dout_dark && (dout_blink & (1U << i)) != 0U) ? 0U : dout_duty[i];
+}
+
 /* Pushes the wanted duties at the hardware; unselected channels are never
- * touched. In the dark half of a blink the selected ones go to zero. */
+ * touched. In the dark half of a blink the blinking ones go to zero. */
 static void dout_drive(void)
 {
     if (dout_mode == DOUT_MODE_QUAD) {
@@ -106,8 +115,7 @@ static void dout_drive(void)
     }
     for (int i = 0; i < PORT_DOUT_COUNT; i++) {
         if ((dout_mask & (1U << i)) == 0U) { continue; }
-        uint32_t want = dout_dark ? 0U : dout_duty[i];
-        PortDout_SetDuty(i + 1, want);
+        PortDout_SetDuty(i + 1, dout_now(i));
     }
 }
 
@@ -119,6 +127,7 @@ static int dout_apply(const char *args, char *err, uint32_t err_len)
 
     uint32_t    want_mask   = dout_mask;
     dout_mode_t want_mode   = dout_mode;
+    uint32_t    want_blink  = dout_blink;
     uint32_t    want_period = dout_period_ms;
     uint32_t    want_res    = dout_res;
     uint32_t    want_duty[PORT_DOUT_COUNT];
@@ -129,24 +138,28 @@ static int dout_apply(const char *args, char *err, uint32_t err_len)
         want_freq[i] = dout_freq_hz[i];
     }
 
-    if (PortCmd_GetStr(args, "ch", probe, sizeof(probe))) {
-        if (!PortCmd_GetMask(args, "ch", PORT_DOUT_COUNT, &v) || v == 0U) {
-            snprintf(err, err_len, "ch=\"%s\" must be channels 1..%d separated by commas",
-                     probe, PORT_DOUT_COUNT);
-            return 0;
-        }
-        want_mask = v;
+    if (!PortCmd_GetChannels(args, probe, sizeof(probe), PORT_DOUT_COUNT, &want_mask,
+                             err, err_len)) {
+        return 0;
     }
 
     if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if (strcmp(probe, "hold") == 0) {
-            want_mode = DOUT_MODE_HOLD;
-        } else if (strcmp(probe, "blink") == 0) {
-            want_mode = DOUT_MODE_BLINK;
-        } else if (strcmp(probe, "quad") == 0) {
+        uint32_t modes[PORT_DOUT_COUNT], named = 0;
+        if (strcmp(probe, "quad") == 0) {
             want_mode = DOUT_MODE_QUAD;
+        } else if (strcmp(probe, "hold") == 0 || strcmp(probe, "blink") == 0) {
+            want_mode = DOUT_MODE_HOLD;
+            want_blink = (probe[0] == 'b') ? (1U << PORT_DOUT_COUNT) - 1U : 0U;
+        } else if (PortCmd_GetWordPairs(args, "mode", PORT_DOUT_COUNT, dout_words, 2U,
+                                        modes, &named)) {
+            want_mode = DOUT_MODE_HOLD;
+            for (int i = 0; i < PORT_DOUT_COUNT; i++) {
+                if ((named & (1U << i)) == 0U) { continue; }
+                if (modes[i] != 0U) { want_blink |= 1U << i; } else { want_blink &= ~(1U << i); }
+            }
         } else {
-            snprintf(err, err_len, "mode=\"%s\" is not hold, blink or quad", probe);
+            snprintf(err, err_len, "mode=\"%s\" is not hold, blink, quad or a list like"
+                     " 1:hold,3:blink", probe);
             return 0;
         }
     }
@@ -175,27 +188,21 @@ static int dout_apply(const char *args, char *err, uint32_t err_len)
     const uint32_t full     = (1UL << want_res) - 1UL;
     const uint32_t freq_max = PORT_DOUT_FREQ_MAX_HZ(want_res);
 
-    if (PortCmd_GetStr(args, "duty", probe, sizeof(probe))) {
-        if (strchr(probe, ':') != NULL) {
-            if (!PortCmd_GetPairs(args, "duty", PORT_DOUT_COUNT, full,
-                                  want_duty, NULL)) {
-                snprintf(err, err_len,
-                         "duty=\"%s\" must be like 1:51,5:191 - outputs 1..%d, "
-                         "0..%lu at res=%lu, each output named at most once",
-                         probe, PORT_DOUT_COUNT,
-                         (unsigned long)full, (unsigned long)want_res);
-                return 0;
-            }
-        } else {
-            if (!PortCmd_GetU32(args, "duty", &v) || v > full) {
-                snprintf(err, err_len, "duty=\"%s\" must be 0..%lu at res=%lu",
-                         probe, (unsigned long)full, (unsigned long)want_res);
-                return 0;
-            }
-            for (int i = 0; i < PORT_DOUT_COUNT; i++) {
-                want_duty[i] = v;
-            }
-        }
+    switch (PortCmd_GetVals(args, "duty", probe, sizeof(probe), PORT_DOUT_COUNT,
+                            0U, full, want_duty)) {
+    case PORTCMD_VALS_BAD_PAIRS:
+        snprintf(err, err_len,
+                 "duty=\"%s\" must be like 1:51,5:191 - outputs 1..%d, "
+                 "0..%lu at res=%lu, each output named at most once",
+                 probe, PORT_DOUT_COUNT,
+                 (unsigned long)full, (unsigned long)want_res);
+        return 0;
+    case PORTCMD_VALS_BAD_ONE:
+        snprintf(err, err_len, "duty=\"%s\" must be 0..%lu at res=%lu",
+                 probe, (unsigned long)full, (unsigned long)want_res);
+        return 0;
+    default:
+        break;
     }
 
     /* Same two shapes as duty (port_dout.h). */
@@ -233,12 +240,8 @@ static int dout_apply(const char *args, char *err, uint32_t err_len)
         }
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     /* Values kept from before must fit a new res too: duty is not rescaled,
@@ -264,6 +267,7 @@ static int dout_apply(const char *args, char *err, uint32_t err_len)
     dout_cycles    = want_cycles;
     dout_res       = want_res;
     dout_mode      = want_mode;
+    dout_blink     = want_blink;
     dout_period_ms = want_period;
     for (int i = 0; i < PORT_DOUT_COUNT; i++) {
         dout_duty[i] = want_duty[i];
@@ -370,6 +374,30 @@ static void dout_quad_step(uint32_t now_ms)
     dout_report_now = 1;
 }
 
+/* The selected channels' mode: one word when they agree, "1:hold,5:blink" otherwise. */
+static void dout_mode_text(char *out, uint32_t out_len)
+{
+    uint32_t blink = dout_blink & dout_mask;
+    if (dout_mode == DOUT_MODE_QUAD || blink == 0U || blink == dout_mask) {
+        snprintf(out, out_len, "%s", dout_mode == DOUT_MODE_QUAD ? "quad" : blink != 0U ? "blink" : "hold");
+        return;
+    }
+    uint32_t idx[PORT_DOUT_COUNT], n = 0;
+    for (int i = 0; i < PORT_DOUT_COUNT; i++) { idx[i] = (blink >> i) & 1U; }
+    char nums[64];
+    PortCmd_FormatPairs(idx, dout_mask, PORT_DOUT_COUNT, nums, sizeof(nums));
+    /* Turn each value digit back into its word. */
+    for (const char *p = nums; *p != '\0' && n + 7U < out_len; p++) {
+        if (p > nums && p[-1] == ':') {
+            const char *w = dout_words[*p - '0'];
+            while (*w != '\0') { out[n++] = *w++; }
+        } else {
+            out[n++] = *p;
+        }
+    }
+    out[n] = '\0';
+}
+
 static void dout_tick(uint32_t now_ms)
 {
     char body[PORTTOOL_REPLY_MAX];
@@ -380,38 +408,33 @@ static void dout_tick(uint32_t now_ms)
     }
     if (dout_report_now) {
         dout_report_now = 0;
-    } else if ((int32_t)(now_ms - dout_due_ms) < 0) {
+        dout_due_ms = now_ms + dout_period_ms;
+    } else if (!PortTool_Due(&dout_due_ms, now_ms, dout_period_ms)) {
         return;
     }
-    dout_due_ms = now_ms + dout_period_ms;
 
-    if (dout_mode == DOUT_MODE_BLINK) {
+    if ((dout_blink & dout_mask) != 0U) {
         dout_dark = !dout_dark;
         dout_drive();
     }
 
-    PortTool_EchoTick(&dout_echo);
-    n = PortTool_EchoFields(&dout_echo, body, sizeof(body));
+    n = PortTool_EchoNext(&dout_echo, body, sizeof(body));
     if (dout_mode == DOUT_MODE_QUAD) {
-        (void)snprintf(body + n, sizeof(body) - n, " mode=quad cycles=%lu sent=%lu done=%d",
+        PortCmd_Append(body, sizeof(body), &n, " mode=quad cycles=%lu sent=%lu done=%d",
                        (unsigned long)dout_cycles, (unsigned long)dout_sent,
                        dout_sent >= 4U * dout_cycles);
         PortTool_Frame("dout", "%s", body);
         return;
     }
-    n += (uint32_t)snprintf(body + n, sizeof(body) - n, " mode=%s res=%lu tick=%lu",
-                            (dout_mode == DOUT_MODE_BLINK) ? "blink" : "hold",
-                            (unsigned long)dout_res,
-                            (unsigned long)PortDout_TickHz());
+    char mode[80];
+    dout_mode_text(mode, sizeof(mode));
+    PortCmd_Append(body, sizeof(body), &n, " mode=%s res=%lu tick=%lu",
+                   mode, (unsigned long)dout_res, (unsigned long)PortDout_TickHz());
 
-    for (int i = 0; i < PORT_DOUT_COUNT && n < sizeof(body); i++) {
+    for (int i = 0; i < PORT_DOUT_COUNT; i++) {
         if ((dout_mask & (1U << i)) == 0U) { continue; }
         /* What is on the pin now (0 in the dark half of a blink). */
-        uint32_t now = dout_dark ? 0U : dout_duty[i];
-        int w = snprintf(body + n, sizeof(body) - n, " ch%d=%lu",
-                         i + 1, (unsigned long)now);
-        if (w < 0) { break; }
-        n += (uint32_t)w;
+        PortCmd_Append(body, sizeof(body), &n, " ch%d=%lu", i + 1, (unsigned long)dout_now(i));
     }
 
     PortTool_Frame("dout", "%s", body);
@@ -434,11 +457,10 @@ static void dout_caps(char *out, uint32_t out_len)
      * this line, and a missing one would become freq=0, below the floor. */
     PortCmd_FormatPairs(actual, (1U << PORT_DOUT_COUNT) - 1U,
                         PORT_DOUT_COUNT, freq, sizeof(freq));
+    char mode[80];
+    dout_mode_text(mode, sizeof(mode));
     snprintf(out, out_len, "ch=%s mode=%s res=%lu duty=%s freq=%s period=%lu cycles=%lu",
-             sel,
-             (dout_mode == DOUT_MODE_QUAD) ? "quad" :
-             (dout_mode == DOUT_MODE_BLINK) ? "blink" : "hold",
-             (unsigned long)dout_res, duty, freq,
+             sel, mode, (unsigned long)dout_res, duty, freq,
              (unsigned long)dout_period_ms, (unsigned long)dout_cycles);
 }
 
@@ -469,7 +491,7 @@ porttool_port_t porttool_dout = {
     .set      = dout_set,
     .stop     = dout_stop,
     .tick     = dout_tick,
-    .echo     = dout_echo_got,
+    .echo     = &dout_echo,
     .caps     = dout_caps,
     .limits   = dout_limits,
 };

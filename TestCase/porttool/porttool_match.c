@@ -120,9 +120,7 @@ void PortMatch_Run(const char *args, char *out, uint32_t len)
     if (ms < MATCH_MS_MIN) { ms = MATCH_MS_MIN; }
     if (ms > MATCH_MS_MAX) { ms = MATCH_MS_MAX; }
     /* The rates the rs485 session takes; anything else falls back. */
-    if (PortCmd_GetU32(args, "baud", &baud) &&
-        baud != 9600U && baud != 19200U && baud != 38400U &&
-        baud != 57600U && baud != 115200U) {
+    if (PortCmd_GetU32(args, "baud", &baud) && !PortTool_BaudOk(baud, PORTTOOL_BAUDS_RS485)) {
         baud = PORT_RS485_DEFAULT_BAUD;
     }
     if (PortCmd_GetU32(args, "bps", &bps) && !PortCan_RateIndex(bps, &rate)) {

@@ -33,7 +33,6 @@
 
 #include "main.h"
 #include <stdio.h>
-#include <string.h>
 
 #if PORTTOOL_ENABLE
 
@@ -68,52 +67,30 @@ static const int8_t din_quad_step[16] = {
  * (DECISIONS.md 9). */
 static porttool_echo_t din_echo;
 
-static void din_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&din_echo, value);
-}
+/* Indexed by din_mode_t. */
+static const char *const din_words[] = { "level", "quad" };
+#define DIN_WORDS (sizeof(din_words) / sizeof(din_words[0]))
 
 /* A malformed parameter is refused, not ignored; committed only at the end, so
  * a refused line applies nothing. */
 static int din_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[64];
-    uint32_t v;
 
-    uint32_t   want_mask   = din_mask;
-    din_mode_t want_mode   = din_mode;
-    uint32_t   want_period = din_period_ms;
+    uint32_t want_mask   = din_mask;
+    uint32_t want_mode   = (uint32_t)din_mode;
+    uint32_t want_period = din_period_ms;
 
-    if (PortCmd_GetStr(args, "ch", probe, sizeof(probe))) {
-        if (!PortCmd_GetMask(args, "ch", PORT_DIN_COUNT, &v) || v == 0U) {
-            snprintf(err, err_len, "ch=\"%s\" must be channels 1..%d separated by commas",
-                     probe, PORT_DIN_COUNT);
-            return 0;
-        }
-        want_mask = v;
-    }
-
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        if (strcmp(probe, "level") == 0) {
-            want_mode = DIN_MODE_LEVEL;
-        } else if (strcmp(probe, "quad") == 0) {
-            want_mode = DIN_MODE_QUAD;
-        } else {
-            snprintf(err, err_len, "mode=\"%s\" is not level or quad", probe);
-            return 0;
-        }
-    }
-
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetChannels(args, probe, sizeof(probe), PORT_DIN_COUNT, &want_mask,
+                             err, err_len) ||
+        !PortCmd_GetChoice(args, "mode", din_words, DIN_WORDS, "is not", &want_mode,
+                           err, err_len) ||
+        !PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     din_mask      = want_mask;
-    din_mode      = want_mode;
+    din_mode      = (din_mode_t)want_mode;
     din_period_ms = want_period;
     return 1;
 }
@@ -197,35 +174,27 @@ static void din_tick(uint32_t now_ms)
         din_quad_sample(bits);
     }
 
-    if ((int32_t)(now_ms - din_due_ms) < 0) {
+    if (!PortTool_Due(&din_due_ms, now_ms, din_period_ms)) {
         return;
     }
-    din_due_ms = now_ms + din_period_ms;
 
-    PortTool_EchoTick(&din_echo);
-    n = PortTool_EchoFields(&din_echo, body, sizeof(body));
-    n += (uint32_t)snprintf(body + n, sizeof(body) - n, " v=0x%02X mode=%s",
-                            bits,
-                            (din_mode == DIN_MODE_QUAD) ? "quad" : "level");
+    n = PortTool_EchoNext(&din_echo, body, sizeof(body));
+    PortCmd_Append(body, sizeof(body), &n, " v=0x%02X mode=%s", bits, din_words[din_mode]);
 
     if (din_mode == DIN_MODE_QUAD) {
-        for (int i = 0; i < DIN_ENC_COUNT && n < sizeof(body); i++) {
-            int w = snprintf(body + n, sizeof(body) - n, " g%d=%ld d%d=%d",
-                             i + 1, (long)din_enc_count[i], i + 1, (int)din_enc_dir[i]);
-            if (w < 0) { break; }
-            n += (uint32_t)w;
+        for (int i = 0; i < DIN_ENC_COUNT; i++) {
+            PortCmd_Append(body, sizeof(body), &n, " g%d=%ld d%d=%d",
+                           i + 1, (long)din_enc_count[i], i + 1, (int)din_enc_dir[i]);
         }
-        n += (uint32_t)snprintf(body + n, sizeof(body) - n, " err=%lu moved=0x%02X",
-                                (unsigned long)din_enc_err, din_moved);
+        PortCmd_Append(body, sizeof(body), &n, " err=%lu moved=0x%02X",
+                       (unsigned long)din_enc_err, din_moved);
     } else {
         /* Level mode only: next to the quad counters the frame would exceed
          * PORTTOOL_REPLY_MAX, and v= already carries all eight pins. */
-        for (uint32_t i = 0; i < PORT_DIN_COUNT && n < sizeof(body); i++) {
+        for (uint32_t i = 0; i < PORT_DIN_COUNT; i++) {
             if ((din_mask & (1U << i)) == 0U) { continue; }
-            int w = snprintf(body + n, sizeof(body) - n, " ch%lu=%d",
-                             (unsigned long)(i + 1U), (bits >> i) & 1U);
-            if (w < 0) { break; }
-            n += (uint32_t)w;
+            PortCmd_Append(body, sizeof(body), &n, " ch%lu=%d",
+                           (unsigned long)(i + 1U), (int)((bits >> i) & 1U));
         }
     }
 
@@ -238,15 +207,16 @@ static void din_caps(char *out, uint32_t out_len)
 
     PortCmd_FormatMask(din_mask, PORT_DIN_COUNT, sel, sizeof(sel));
     snprintf(out, out_len, "ch=%s mode=%s period=%lu",
-             sel,
-             (din_mode == DIN_MODE_QUAD) ? "quad" : "level",
-             (unsigned long)din_period_ms);
+             sel, din_words[din_mode], (unsigned long)din_period_ms);
 }
 
 static void din_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "ch:1..%u mode:level|quad period:%lu..",
-             (unsigned)PORT_DIN_COUNT, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char modes[32];
+
+    PortCmd_FormatWords(din_words, DIN_WORDS, "|", "|", modes, sizeof(modes));
+    snprintf(out, out_len, "ch:1..%u mode:%s period:%lu..",
+             (unsigned)PORT_DIN_COUNT, modes, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 porttool_port_t porttool_din = {
@@ -262,7 +232,7 @@ porttool_port_t porttool_din = {
     .set      = din_set,
     .stop     = din_stop,
     .tick     = din_tick,
-    .echo     = din_echo_got,
+    .echo     = &din_echo,
     .caps     = din_caps,
     .limits   = din_limits,
 };

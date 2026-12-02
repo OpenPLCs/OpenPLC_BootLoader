@@ -49,7 +49,6 @@
 #include "porttool_cmd.h"
 
 #include <stdio.h>
-#include <string.h>
 
 #if PORTTOOL_ENABLE
 
@@ -99,21 +98,33 @@ static uint32_t can_get_u32(const uint8_t *d)
            ((uint32_t)d[2] << 8)  | (uint32_t)d[3];
 }
 
-/* The role wins: echo and bus open the controller in NORMAL. */
-static const char *can_mode_name(uint32_t mode)
+/* mode= words, and the HAL mode and role each opens with: echo and bus open
+ * the controller in NORMAL. */
+static const char *const can_words[] = {
+    "normal", "listen", "loopback", "extloop", "echo", "bus",
+};
+#define CAN_WORDS (sizeof(can_words) / sizeof(can_words[0]))
+
+static const struct {
+    uint32_t   hal;
+    can_role_t role;
+} can_word_mode[CAN_WORDS] = {
+    { FDCAN_MODE_NORMAL,            CAN_ROLE_SEND },
+    { FDCAN_MODE_BUS_MONITORING,    CAN_ROLE_SEND },
+    { FDCAN_MODE_INTERNAL_LOOPBACK, CAN_ROLE_SEND },
+    { FDCAN_MODE_EXTERNAL_LOOPBACK, CAN_ROLE_SEND },
+    { FDCAN_MODE_NORMAL,            CAN_ROLE_ECHO },
+    { FDCAN_MODE_NORMAL,            CAN_ROLE_BUS  },
+};
+
+static const char *can_mode_name(void)
 {
-    if (can_role == CAN_ROLE_ECHO) {
-        return "echo";
+    for (uint32_t i = 0; i < CAN_WORDS; i++) {
+        if (can_word_mode[i].hal == can_mode && can_word_mode[i].role == can_role) {
+            return can_words[i];
+        }
     }
-    if (can_role == CAN_ROLE_BUS) {
-        return "bus";
-    }
-    switch (mode) {
-    case FDCAN_MODE_BUS_MONITORING:    return "listen";
-    case FDCAN_MODE_INTERNAL_LOOPBACK: return "loopback";
-    case FDCAN_MODE_EXTERNAL_LOOPBACK: return "extloop";
-    default:                           return "normal";
-    }
+    return can_words[0];
 }
 
 static int can_apply(const char *args, char *err, uint32_t err_len)
@@ -137,37 +148,18 @@ static int can_apply(const char *args, char *err, uint32_t err_len)
         want_rate = idx;
     }
 
-    if (PortCmd_GetStr(args, "mode", probe, sizeof(probe))) {
-        /* Every branch sets the role too. */
-        want_role = CAN_ROLE_SEND;
-        if (strcmp(probe, "normal") == 0) {
-            want_mode = FDCAN_MODE_NORMAL;
-        } else if (strcmp(probe, "listen") == 0) {
-            want_mode = FDCAN_MODE_BUS_MONITORING;
-        } else if (strcmp(probe, "loopback") == 0) {
-            want_mode = FDCAN_MODE_INTERNAL_LOOPBACK;
-        } else if (strcmp(probe, "extloop") == 0) {
-            want_mode = FDCAN_MODE_EXTERNAL_LOOPBACK;
-        } else if (strcmp(probe, "echo") == 0) {
-            want_mode = FDCAN_MODE_NORMAL;
-            want_role = CAN_ROLE_ECHO;
-        } else if (strcmp(probe, "bus") == 0) {
-            want_mode = FDCAN_MODE_NORMAL;
-            want_role = CAN_ROLE_BUS;
-        } else {
-            snprintf(err, err_len,
-                     "mode=\"%s\" must be normal, listen, loopback, extloop, "
-                     "echo or bus", probe);
-            return 0;
-        }
+    uint32_t word = CAN_WORDS;
+    if (!PortCmd_GetChoice(args, "mode", can_words, CAN_WORDS, "must be", &word,
+                           err, err_len)) {
+        return 0;
+    }
+    if (word < CAN_WORDS) {
+        want_mode = can_word_mode[word].hal;
+        want_role = can_word_mode[word].role;
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     can_rate      = want_rate;
@@ -362,10 +354,9 @@ static void can_tick(uint32_t now_ms)
 
     can_collect();
 
-    if ((int32_t)(now_ms - can_due_ms) < 0) {
+    if (!PortTool_Due(&can_due_ms, now_ms, can_period_ms)) {
         return;
     }
-    can_due_ms = now_ms + can_period_ms;
 
     /* Listen-only and the responder roles never start a frame. */
     if (can_mode != FDCAN_MODE_BUS_MONITORING && can_role == CAN_ROLE_SEND) {
@@ -395,23 +386,21 @@ static void can_tick(uint32_t now_ms)
     lec = PortCan_LastError();
     bus = PortCan_State();   /* after LastError: reading PSR clears LEC */
 
-    PortTool_EchoTick(&can_echo);
-    n = PortTool_EchoFields(&can_echo, body, sizeof(body));
-    (void) snprintf(body + n, sizeof(body) - n,
-                    " bps=%lu mode=%s alive=%d tx=%lu rx_frames=%lu junk=%lu"
-                    " replied=%lu tec=%lu rec=%lu lec=%lu",
-                    (unsigned long)PortCan_RateBps(can_rate),
-                    can_mode_name(can_mode), PortCan_Alive(),
-                    (unsigned long)can_tx_count, (unsigned long)can_rx_count,
-                    (unsigned long)can_junk, (unsigned long)can_replied,
-                    (unsigned long)tec, (unsigned long)rec,
-                    (unsigned long)lec);
+    n = PortTool_EchoNext(&can_echo, body, sizeof(body));
+    PortCmd_Append(body, sizeof(body), &n,
+                   " bps=%lu mode=%s alive=%d tx=%lu rx_frames=%lu junk=%lu"
+                   " replied=%lu tec=%lu rec=%lu lec=%lu",
+                   (unsigned long)PortCan_RateBps(can_rate),
+                   can_mode_name(), PortCan_Alive(),
+                   (unsigned long)can_tx_count, (unsigned long)can_rx_count,
+                   (unsigned long)can_junk, (unsigned long)can_replied,
+                   (unsigned long)tec, (unsigned long)rec,
+                   (unsigned long)lec);
     if (can_role == CAN_ROLE_BUS) {
         static const char *const names[] = { "active", "warning", "passive", "off" };
-        uint32_t m = (uint32_t) strlen(body);
 
-        (void) snprintf(body + m, sizeof(body) - m, " lost=%lu bus=%s",
-                        (unsigned long)can_lost, names[bus & 3]);
+        PortCmd_Append(body, sizeof(body), &n, " lost=%lu bus=%s",
+                       (unsigned long)can_lost, names[bus & 3]);
     }
 
     PortTool_Frame("can", "%s", body);
@@ -421,7 +410,7 @@ static void can_caps(char *out, uint32_t out_len)
 {
     snprintf(out, out_len, "baud=%lu mode=%s period=%lu",
              (unsigned long)PortCan_RateBps(can_rate),
-             can_mode_name(can_mode), (unsigned long)can_period_ms);
+             can_mode_name(), (unsigned long)can_period_ms);
 }
 
 /* The rate list comes from the driver's table. */
@@ -437,9 +426,11 @@ static void can_limits(char *out, uint32_t out_len)
         n += (uint32_t)w;
     }
     if (n < out_len) {
-        (void) snprintf(out + n, out_len - n,
-                        " mode:normal|listen|loopback|extloop|echo|bus period:%lu..",
-                        (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+        char modes[64];
+
+        PortCmd_FormatWords(can_words, CAN_WORDS, "|", "|", modes, sizeof(modes));
+        (void) snprintf(out + n, out_len - n, " mode:%s period:%lu..",
+                        modes, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
     }
 }
 

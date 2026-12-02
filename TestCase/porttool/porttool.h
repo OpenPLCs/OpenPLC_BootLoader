@@ -111,6 +111,62 @@ void PortTool_EchoTick(porttool_echo_t *e);
  * else adds its own separator. */
 uint32_t PortTool_EchoFields(const porttool_echo_t *e, char *out, uint32_t out_len);
 
+/* EchoTick then EchoFields: what most sessions do to open a frame body. */
+uint32_t PortTool_EchoNext(porttool_echo_t *e, char *out, uint32_t out_len);
+
+/* "<seq>\n", what a loop=link session sends for the peer to return; returns
+ * its length. */
+uint32_t PortTool_EchoLine(const porttool_echo_t *e, char *out, uint32_t out_len);
+
+/* 1 once now_ms has reached *due_ms, which then moves one period on; 0 before. */
+int PortTool_Due(uint32_t *due_ms, uint32_t now_ms, uint32_t period_ms);
+
+/* Byte counters of a streaming link session (eth, usb). Everything moved in
+ * either direction counts towards kbps= (DECISIONS.md 98). */
+typedef struct {
+    uint32_t rx_bytes;
+    uint32_t tx_bytes;
+    uint32_t window_bytes;   /* both directions since the last frame */
+} porttool_stream_t;
+
+static inline void PortTool_StreamReset(porttool_stream_t *s)
+{
+    s->rx_bytes = 0U;
+    s->tx_bytes = 0U;
+    s->window_bytes = 0U;
+}
+
+static inline void PortTool_StreamRx(porttool_stream_t *s, uint32_t n)
+{
+    s->rx_bytes += n;
+    s->window_bytes += n;
+}
+
+static inline void PortTool_StreamTx(porttool_stream_t *s, uint32_t n)
+{
+    s->tx_bytes += n;
+    s->window_bytes += n;
+}
+
+/* Kilobits per second over the period just ended; starts the next window. */
+static inline uint32_t PortTool_StreamKbps(porttool_stream_t *s, uint32_t period_ms)
+{
+    uint32_t kbps = (period_ms > 0U) ? ((s->window_bytes * 8U) / period_ms) : 0U;
+    s->window_bytes = 0U;
+    return kbps;
+}
+
+/* Serial rates the rs485 session and pt.run match take, in this order; rs232
+ * takes the same plus 230400 (decision 104). */
+#define PORTTOOL_BAUDS_RS485 5U
+#define PORTTOOL_BAUDS_RS232 6U
+
+/* Whether baud is one of the first n_bauds of the list above. */
+int PortTool_BaudOk(uint32_t baud, uint32_t n_bauds);
+
+/* The first n_bauds rates joined by sep: "9600 19200" or "9600|19200". */
+void PortTool_BaudList(uint32_t n_bauds, const char *sep, char *out, uint32_t out_len);
+
 /* Where a decimal scan of a link's bytes has got to; kept by the caller across
  * calls, so a number split over two reads still comes out whole. */
 typedef struct {
@@ -159,10 +215,10 @@ typedef struct {
      * elapsed and pushes its own frames. */
     void (*tick)(uint32_t now_ms);
 
-    /* Hands the session a number the PC echoed back over the control port.
-     * Only loop=ctrl ports have one: a loop=link port must take its reply off
-     * the link under test, or its counter would climb while that link is dead. */
-    void (*echo)(uint32_t value);
+    /* The counter pt.echo hands the PC's number to. Only loop=ctrl ports have
+     * one: a loop=link port must take its reply off the link under test, or its
+     * counter would climb while that link is dead. */
+    porttool_echo_t *echo;
 
     /* The port's current parameter values for pt.caps, as "k=v k=v". */
     void (*caps)(char *out, uint32_t out_len);
@@ -225,6 +281,11 @@ int PortTool_PortRunning(const char *name);
 /* Services lwIP once the ethernet session has brought it up; called every
  * superloop pass. Lives in porttool_eth.c. */
 void PortEth_Poll(void);
+
+/* Brings lwIP up once (MX_LWIP_Init is once-only) and applies the eth
+ * session's addressing; 0 with the reason in err when there is no default
+ * interface. Lives in porttool_eth.c. */
+int PortEth_LwipUp(char *err, uint32_t err_len);
 
 /* Hands the usb session bytes from the CDC pipe. Runs in USB interrupt context
  * (CDC_Receive_FS), so it only counts and scans; frames go out from the tick.

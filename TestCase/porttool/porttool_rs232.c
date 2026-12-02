@@ -31,21 +31,17 @@ static uint32_t rs232_baud = PORTTOOL_LINE_DEFAULT_BAUD;
  * the USB-232 adapter (decision 104). */
 static int rs232_baud_ok(uint32_t b)
 {
-    return b == 9600U || b == 19200U || b == 38400U || b == 57600U ||
-           b == 115200U || b == 230400U;
+    return PortTool_BaudOk(b, PORTTOOL_BAUDS_RS232);
 }
 
 static porttool_echo_t rs232_echo;
-
-static void rs232_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&rs232_echo, value);
-}
 
 static int rs232_apply(const char *args, char *err, uint32_t err_len)
 {
     char probe[32];
     uint32_t v;
+    /* Committed only at the end, so a refused line changes nothing. */
+    uint32_t want_baud = rs232_baud, want_period = rs232_period_ms;
 
     if (PortCmd_GetStr(args, "baud", probe, sizeof(probe))) {
         if (!PortCmd_GetU32(args, "baud", &v) || !rs232_baud_ok(v)) {
@@ -54,15 +50,17 @@ static int rs232_apply(const char *args, char *err, uint32_t err_len)
                      probe);
             return 0;
         }
-        rs232_baud = v;
+        want_baud = v;
     }
     if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
         if (!PortCmd_GetU32(args, "period", &v)) {
             snprintf(err, err_len, "period=\"%s\" is not a number", probe);
             return 0;
         }
-        rs232_period_ms = PortTool_ClampPeriod(v);
+        want_period = PortTool_ClampPeriod(v);
     }
+    rs232_baud = want_baud;
+    rs232_period_ms = want_period;
     return 1;
 }
 
@@ -100,16 +98,14 @@ static void rs232_tick(uint32_t now_ms)
     char body[PORTTOOL_REPLY_MAX];
     uint32_t n;
 
-    if ((int32_t)(now_ms - rs232_due_ms) < 0) {
+    if (!PortTool_Due(&rs232_due_ms, now_ms, rs232_period_ms)) {
         return;
     }
-    rs232_due_ms = now_ms + rs232_period_ms;
 
-    PortTool_EchoTick(&rs232_echo);
-    n = PortTool_EchoFields(&rs232_echo, body, sizeof(body));
-    n += (uint32_t)snprintf(body + n, sizeof(body) - n, " rxlines=%lu baud=%lu",
-                            (unsigned long)PortTool_LinesReceived(),
-                            (unsigned long)PortTool_LineBaud());
+    n = PortTool_EchoNext(&rs232_echo, body, sizeof(body));
+    PortCmd_Append(body, sizeof(body), &n, " rxlines=%lu baud=%lu",
+                   (unsigned long)PortTool_LinesReceived(),
+                   (unsigned long)PortTool_LineBaud());
 
     PortTool_Frame("rs232", "%s", body);
 }
@@ -122,8 +118,10 @@ static void rs232_caps(char *out, uint32_t out_len)
 
 static void rs232_limits(char *out, uint32_t out_len)
 {
-    snprintf(out, out_len, "baud:9600|19200|38400|57600|115200|230400 period:%lu..",
-             (unsigned long)PORTTOOL_PERIOD_MIN_MS);
+    char list[56];
+
+    PortTool_BaudList(PORTTOOL_BAUDS_RS232, "|", list, sizeof(list));
+    snprintf(out, out_len, "baud:%s period:%lu..", list, (unsigned long)PORTTOOL_PERIOD_MIN_MS);
 }
 
 porttool_port_t porttool_rs232 = {
@@ -139,7 +137,7 @@ porttool_port_t porttool_rs232 = {
     .set      = rs232_set,
     .stop     = rs232_stop,
     .tick     = rs232_tick,
-    .echo     = rs232_echo_got,
+    .echo     = &rs232_echo,
     .caps     = rs232_caps,
     .limits   = rs232_limits,
 };

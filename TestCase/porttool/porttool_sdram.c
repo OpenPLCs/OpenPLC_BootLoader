@@ -84,12 +84,8 @@ static int sdram_apply(const char *args, char *err, uint32_t err_len)
         want_wait = v;
     }
 
-    if (PortCmd_GetStr(args, "period", probe, sizeof(probe))) {
-        if (!PortCmd_GetU32(args, "period", &v)) {
-            snprintf(err, err_len, "period=\"%s\" is not a number", probe);
-            return 0;
-        }
-        want_period = PortTool_ClampPeriod(v);
+    if (!PortCmd_GetPeriod(args, probe, sizeof(probe), &want_period, err, err_len)) {
+        return 0;
     }
 
     sdram_wait_ms   = want_wait;
@@ -140,11 +136,6 @@ static void sdram_stop(void)
     sdram_ready = 0;
 }
 
-static void sdram_echo_got(uint32_t value)
-{
-    PortTool_EchoGot(&sdram_echo, value);
-}
-
 static void sdram_tick(uint32_t now_ms)
 {
     char body[PORTTOOL_REPLY_MAX];
@@ -178,25 +169,23 @@ static void sdram_tick(uint32_t now_ms)
         break;
     }
 
-    if ((int32_t)(now_ms - sdram_due_ms) < 0) {
+    if (!PortTool_Due(&sdram_due_ms, now_ms, sdram_period_ms)) {
         return;
     }
-    sdram_due_ms = now_ms + sdram_period_ms;
 
-    PortTool_EchoTick(&sdram_echo);
-    n = PortTool_EchoFields(&sdram_echo, body, sizeof(body));
+    n = PortTool_EchoNext(&sdram_echo, body, sizeof(body));
 
     /* failed= is summed over the whole run, so one bad cycle stays visible. */
-    (void) snprintf(body + n, sizeof(body) - n,
-                    " ready=%u phase=%s cycles=%lu checked=%lu failed=%lu"
-                    " first_bad=0x%08lX wait_ms=%lu seed=0x%08lX",
-                    (unsigned)sdram_ready, sdram_phase_name(),
-                    (unsigned long)sdram_cycles,
-                    (unsigned long)sdram_last.checked,
-                    (unsigned long)sdram_failed_total,
-                    (unsigned long)sdram_first_bad,
-                    (unsigned long)sdram_wait_ms,
-                    (unsigned long)sdram_last.seed);
+    PortCmd_Append(body, sizeof(body), &n,
+                   " ready=%u phase=%s cycles=%lu checked=%lu failed=%lu"
+                   " first_bad=0x%08lX wait_ms=%lu seed=0x%08lX",
+                   (unsigned)sdram_ready, sdram_phase_name(),
+                   (unsigned long)sdram_cycles,
+                   (unsigned long)sdram_last.checked,
+                   (unsigned long)sdram_failed_total,
+                   (unsigned long)sdram_first_bad,
+                   (unsigned long)sdram_wait_ms,
+                   (unsigned long)sdram_last.seed);
 
     PortTool_Frame("sdram", "%s", body);
 }
@@ -226,7 +215,7 @@ porttool_port_t porttool_sdram = {
     .set      = sdram_set,
     .stop     = sdram_stop,
     .tick     = sdram_tick,
-    .echo     = sdram_echo_got,
+    .echo     = &sdram_echo,
     .caps     = sdram_caps,
     .limits   = sdram_limits,
 };
