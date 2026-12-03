@@ -15,6 +15,7 @@
 #include "iap_auth.h"
 #include "iap_keyderive.h"
 #include "IAP_boot_handoff.h"
+#include "boot_fault.h"      /* decision 208: a watchdog reset is a fault stop */
 
 #include "main.h"
 
@@ -570,6 +571,17 @@ IAP_Method server_decide(uint8_t boot0Pressed) {
 	printf(boot0Pressed ? "BOOT0 button is pressed!\r\n"
 	                    : "BOOT0 button is not pressed.\r\n");
 
+	/* Decision 208: a watchdog reset does not start the application again by
+	 * itself. It is recorded as the last fault stop whatever else decides
+	 * this boot, and below it keeps the board here with every channel open,
+	 * so a fixed program can go straight up; RESET runs the application. */
+	const bool watchdog = ((boot_handoff_reset_rsr()
+	                        & (RCC_RSR_IWDG1RSTF | RCC_RSR_WWDG1RSTF)) != 0U);
+	if (watchdog) {
+		boot_fault_note(BOOT_FAULT_WATCHDOG, 0U, true);
+		printf("** Watchdog reset: the application is not restarted (decision 208); press RESET to run it\r\n");
+	}
+
 	/* Is the app region's actual content the one that was signed and accepted
 	 * at the last successful update? */
 	if (bootloader_state_crypto_selftest_passed() && (owner_slot_root() != NULL)) {
@@ -626,7 +638,10 @@ IAP_Method server_decide(uint8_t boot0Pressed) {
 			reason = "upload requested, channel unknown";
 			break;
 		default:
-			if (!app_signature_valid) {
+			if (watchdog) {
+				mode = IAP_ALL;
+				reason = "watchdog reset";
+			} else if (!app_signature_valid) {
 				printf("** App signature invalid or absent - staying in bootloader **\r\n");
 				mode = IAP_ALL;
 				reason = "no valid application";
