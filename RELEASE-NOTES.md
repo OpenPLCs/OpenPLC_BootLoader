@@ -9,6 +9,17 @@ already has firmware on it.
 
 ---
 
+## Next (not released yet)
+
+- **A fault stops the board instead of restarting it**, the way a PLC does: in
+  the bootloader (upload mode included) and in your sketch alike, every output
+  goes off, LED3 blinks (about 0.2 s on, 1.8 s off) and the board waits for the
+  RESET button or a power cycle. Before, the sketch was restarted from the top.
+  The fault's kind and address survive RESET and are reported after it.
+- **After a watchdog reset the sketch is not started again by itself.** The
+  board stays in upload mode, so a fixed sketch can go straight up; RESET runs
+  the sketch as usual.
+
 ## 0.2.0
 
 0.2.0 was republished in place on 2026-11-13 and 2026-11-14 with the fixes

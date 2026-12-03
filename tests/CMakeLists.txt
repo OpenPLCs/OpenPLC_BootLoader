@@ -128,3 +128,11 @@ add_executable(port_dac_test port_dac/stubs/fake_dac.c ${TC_COMMON}/port_dac.c p
 target_include_directories(port_dac_test PRIVATE port_dac/stubs ${TC_COMMON})
 target_compile_definitions(port_dac_test PRIVATE PORTTOOL_HOST_TEST)
 add_test(NAME T4-06 COMMAND port_dac_test)
+
+# The last fault stop in SRAM4 (decision 208): the real boot_fault.c over an array.
+add_executable(boot_fault_test ${IAP}/boot_fault.c boot_fault/test_main.c)
+target_include_directories(boot_fault_test PRIVATE ${IAP})
+target_compile_definitions(boot_fault_test PRIVATE BOOT_FAULT_HOST_TEST)
+target_compile_options(boot_fault_test PRIVATE
+  -include ${CMAKE_CURRENT_SOURCE_DIR}/boot_fault/host_area.h)
+add_test(NAME T1-40 COMMAND boot_fault_test)

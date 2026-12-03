@@ -84,6 +84,19 @@ void boot_handoff_latch_reset_cause(void)
 	}
 	s_reset_rsr   = RCC->RSR;
 	s_rsr_latched = true;
+	/* A fault handler goes by the power-on flag in RCC->RSR to know whether
+	 * this area has been written since power-on (boot_fault.h). Clearing the
+	 * flag below takes that away, so the area is made readable first. Plain
+	 * word writes, no cache maintenance: main() calls this before the D-cache
+	 * RAMs are initialised, and the D-cache stays off. Decision 208. */
+	if ((s_reset_rsr & RCC_RSR_PORRSTF) != 0U) {
+		volatile uint32_t *word = (volatile uint32_t *)BOOT_HANDOFF_ADDR;
+
+		for (uint32_t i = 0U; i < (BOOT_HANDOFF_SIZE / sizeof(uint32_t)); i++) {
+			word[i] = 0U;
+		}
+		__DSB();
+	}
 	__HAL_RCC_CLEAR_RESET_FLAGS();
 }
 

@@ -43,6 +43,7 @@
 #include "owner_slot.h"
 #include "bootloader_state.h"
 #include "boot_log.h"
+#include "boot_fault.h"
 
 /* Port test tool: the PC-driven instrument panel for the terminals. Turn it
  * on by defining the symbol in the project's preprocessor settings. */
@@ -433,6 +434,18 @@ int main(void)
     /* server_decide() only needs to know whether to stay in the bootloader.
      * Both gestures mean yes; they differ only in what happened above. */
     s_boot_mode = server_decide((gesture == BOOT0_GESTURE_NONE) ? 0U : 1U);
+  }
+
+  /* Decision 208: a watchdog reset does not start the application again by
+   * itself. It is noted as the last fault stop, and the board stays here with
+   * every channel open, so a fixed program can go straight up; RESET runs the
+   * application as usual. */
+  if ((boot_handoff_reset_rsr() & (RCC_RSR_IWDG1RSTF | RCC_RSR_WWDG1RSTF)) != 0U) {
+    boot_fault_note(BOOT_FAULT_WATCHDOG, 0U, true);
+    printf("** Watchdog reset: the application is not restarted (decision 208); press RESET to run it\r\n");
+    if (s_boot_mode == IAP_NONE) {
+      s_boot_mode = IAP_ALL;
+    }
   }
 
   if (s_boot_mode == IAP_NONE) {

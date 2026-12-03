@@ -17,6 +17,7 @@
 #include "SD/sd_test.h"
 #include "SDRAM/sdram_test.h"
 #include "IAP_boot_handoff.h"   /* the reset cause main() latched at boot */
+#include "boot_fault.h"         /* the last fault since power-on: decision 208 */
 #include "port_adc.h"
 #include "port_dac.h"
 #include "port_led.h"
@@ -328,14 +329,24 @@ static void run_sd_speed(const char *args, char *out, uint32_t len)
 /* Why the board last came up, as main() latched it from RCC->RSR
  * (boot_handoff_latch_reset_cause). The PC sees THAT a board restarted from the
  * tick; this says why (PIN vs IWDG). The raw word keeps flags the name's
- * first-match order hides. */
+ * first-match order hides. fault= is the last fault stop since power-on
+ * (decision 208, boot_fault.h). */
 static void run_reset_cause(const char *args, char *out, uint32_t len)
 {
+    boot_fault_info_t f;
+
     (void)args;
 
-    snprintf(out, len, "cause=%s rsr=0x%08lX",
-             boot_handoff_reset_cause_str(),
-             (unsigned long)boot_handoff_reset_rsr());
+    if (boot_fault_last(&f)) {
+        snprintf(out, len, "cause=%s rsr=0x%08lX fault=%s fpc=0x%08lX",
+                 boot_handoff_reset_cause_str(),
+                 (unsigned long)boot_handoff_reset_rsr(),
+                 boot_fault_kind_str(f.kind), (unsigned long)f.pc);
+    } else {
+        snprintf(out, len, "cause=%s rsr=0x%08lX fault=none",
+                 boot_handoff_reset_cause_str(),
+                 (unsigned long)boot_handoff_reset_rsr());
+    }
 }
 
 /* CRC32 of a window of SDRAM, reading only: checks what a tool wrote there

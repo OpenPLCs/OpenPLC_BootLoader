@@ -22,8 +22,11 @@
 #include "stm32h7xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdio.h>
+
 #include "boot_log.h"
+#include "boot_fault.h"
+#include "fault_stop.h"
+#include <stdbool.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -343,91 +346,32 @@ static void fault_log_record(const char *name, const uint32_t *frame,
 
 /*
  * Called from the naked handlers above with the exception frame still intact.
- * `frame` is the stack pointer at exception entry, `exc_return` is the LR value
- * the core supplied, `which` names the handler.
+ *
+ * Decision 208 ($PROD/docs/tables/DECISIONS.md): a fault stops the board the
+ * way a PLC does -- one [FAULT] line in the boot log, the fault noted in SRAM4
+ * (boot_fault.h), every output safe and LED3 blinking (fault_stop.h) -- and
+ * waits for RESET or a power cut. Never resets by itself. No printf: a fault
+ * can come before the C runtime is set up (even before main()), and printf
+ * then faults itself, which is what locked board ...3938 on 2026-12-03.
+ *
+ * Nothing here may rely on .data or .bss. RCC->RSR still holding the power-on
+ * flag means main() has not latched it yet, so SRAM4 may be unwritten since
+ * power-on and must not be read (ECC): the boot log is skipped and
+ * boot_fault_note() starts the area afresh.
  */
 void IT_Fault_Report(uint32_t *frame, uint32_t exc_return, uint32_t which)
 {
     static const char * const names[] = {
         "Unknown", "HardFault", "MemManage", "BusFault", "UsageFault"
     };
-    const uint32_t cfsr  = SCB->CFSR;
-    const uint32_t hfsr  = SCB->HFSR;
-    const uint32_t mmfsr = cfsr & 0xFFU;
-    const uint32_t bfsr  = (cfsr >> 8) & 0xFFU;
-    const uint32_t ufsr  = (cfsr >> 16) & 0xFFFFU;
+    const uint32_t kind = (which < 5U) ? which : 0U;
+    const bool written = ((RCC->RSR & RCC_RSR_PORRSTF) == 0U);
 
-    /* Before the full report: it survives the reset even if printf faults. */
-    fault_log_record(names[(which < 5U) ? which : 0U], frame, cfsr, hfsr);
-
-    printf("\n--- %s ---\n", names[(which < 5U) ? which : 0U]);
-    printf("frame @ 0x%08lX (%s)  EXC_RETURN = 0x%08lX\n",
-           (unsigned long) (uint32_t) frame,
-           ((exc_return & 4U) != 0U) ? "PSP" : "MSP",
-           (unsigned long) exc_return);
-
-    /* The stacked frame: R0 R1 R2 R3 R12 LR PC xPSR. PC is the instruction
-     * that faulted (or the one after it, for imprecise errors); LR is the
-     * return address of whoever called that code -- run both through
-     * addr2line to get file and line. */
-    printf("R0  = 0x%08lX  R1 = 0x%08lX  R2 = 0x%08lX  R3 = 0x%08lX\n",
-           (unsigned long) frame[0], (unsigned long) frame[1],
-           (unsigned long) frame[2], (unsigned long) frame[3]);
-    printf("R12 = 0x%08lX  LR = 0x%08lX  PC = 0x%08lX  xPSR = 0x%08lX\n",
-           (unsigned long) frame[4], (unsigned long) frame[5],
-           (unsigned long) frame[6], (unsigned long) frame[7]);
-
-    printf("CFSR = 0x%08lX  HFSR = 0x%08lX\n",
-           (unsigned long) cfsr, (unsigned long) hfsr);
-
-    /* Decoded, because the bit that matters here is easy to miss in hex. */
-    if (mmfsr != 0U) {
-        printf("  MemManage:%s%s%s%s%s\n",
-               (mmfsr & (1U << 0)) ? " IACCVIOL"  : "",
-               (mmfsr & (1U << 1)) ? " DACCVIOL"  : "",
-               (mmfsr & (1U << 3)) ? " MUNSTKERR" : "",
-               (mmfsr & (1U << 4)) ? " MSTKERR"   : "",
-               (mmfsr & (1U << 5)) ? " MLSPERR"   : "");
+    (void) exc_return;
+    if (written) {
+        fault_log_record(names[kind], frame, SCB->CFSR, SCB->HFSR);
     }
-    if (bfsr != 0U) {
-        printf("  BusFault:%s%s%s%s%s%s\n",
-               (bfsr & (1U << 0)) ? " IBUSERR"     : "",
-               (bfsr & (1U << 1)) ? " PRECISERR"   : "",
-               (bfsr & (1U << 2)) ? " IMPRECISERR" : "",
-               (bfsr & (1U << 3)) ? " UNSTKERR"    : "",
-               (bfsr & (1U << 4)) ? " STKERR"      : "",
-               (bfsr & (1U << 5)) ? " LSPERR"      : "");
-    }
-    if (ufsr != 0U) {
-        printf("  UsageFault:%s%s%s%s%s%s\n",
-               (ufsr & (1U << 0)) ? " UNDEFINSTR" : "",
-               (ufsr & (1U << 1)) ? " INVSTATE"   : "",
-               (ufsr & (1U << 2)) ? " INVPC"      : "",
-               (ufsr & (1U << 3)) ? " NOCP"       : "",
-               (ufsr & (1U << 8)) ? " UNALIGNED"  : "",
-               (ufsr & (1U << 9)) ? " DIVBYZERO"  : "");
-    }
-
-    /* Only meaningful when the corresponding valid bit is set; printing them
-     * unconditionally, as the old version did with MMFAR, invites reading a
-     * stale address as if it were this fault's. */
-    if ((mmfsr & (1U << 7)) != 0U) {
-        printf("  MMFAR = 0x%08lX\n", (unsigned long) SCB->MMFAR);
-    }
-    if ((bfsr & (1U << 7)) != 0U) {
-        printf("  BFAR  = 0x%08lX\n", (unsigned long) SCB->BFAR);
-    }
-    if ((bfsr & (1U << 2)) != 0U) {
-        printf("  (imprecise: the faulting store already retired, so PC points\n"
-               "   at whatever was executing when the error caught up, not at\n"
-               "   the access itself)\n");
-    }
-
-    fflush(stdout);
-
-    /* Deliberately hangs. Never reset to recover here: a fault that resets
-     * itself away leaves no evidence and turns a reproducible bug into an
-     * intermittent one. The board stays put with the report in SWO and the boot log. */
-    while (1) { }
+    boot_fault_note((uint8_t) kind, frame[6], written);
+    fault_stop();
 }
 /* USER CODE END 1 */
