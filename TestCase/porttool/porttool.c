@@ -5,7 +5,6 @@
 #include "porttool.h"
 #include "porttool_cmd.h"
 #include "porttool_calw.h"  /* pt.calw; also where PORTTOOL_CALIB_BASE comes from */
-#include "porttool_aodiag.h" /* TEMPORARY: pt.aodiag, see that header */
 #include "porttool_run.h"
 #include "porttool_age.h"   /* pt.age: the aging mode in sector 6 */
 #include "port_led.h"
@@ -744,8 +743,6 @@ static void dispatch(const char *line)
         cmd_led(rest);
     } else if (strcmp(verb, "pt.age") == 0) {
         PortAge_Command(rest);
-    } else if (strcmp(verb, "pt.aodiag") == 0) {   /* TEMPORARY, porttool_aodiag.h */
-        PortTool_AoDiag(rest, stop_all);
     } else {
         printf("ERR unknown command \"%s\"\r\n", verb);
     }

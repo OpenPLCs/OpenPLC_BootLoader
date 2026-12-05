@@ -25,7 +25,6 @@
 //   pt.hold  [<ms>]            renew the deadman, 0 disarms, bare word queries
 //   pt.led   fault=0|1         drive the indicator from the PC
 //   pt.run   [<target>]        list one-shot actions, or perform one
-//   pt.aodiag exp=E0..E6 ...   TEMPORARY AO noise experiment, not in pt.caps
 //
 // pt.hold is the one thing the board decides on its own: whether the PC is
 // still there, so a dead PC does not leave outputs driven (DECISIONS.md 37).
