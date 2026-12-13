@@ -12,6 +12,8 @@
 //   tx=<ga>:<v>    pt.set only, mode=frames only: send one GroupValueWrite
 //                  of v (0..63) to ga now, from src= (the KNX analyser
 //                  window, DECISIONS.md 138 #8, PORTTOOL-FLOW.md B.12)
+//   tx=<ga>:x<hex> the same with 1..6 data octets after the APCI octet,
+//                  e.g. x0CA1 = DPT 9 23.7 (decision 220)
 //
 // Frames:
 //   !knx t=48213 seq=1 rx=0 miss=0 mode=loopback bus=ok vcc=1 ok=1 idle=0
@@ -245,13 +247,16 @@ static int knx_start(const char *args, char *err, uint32_t err_len)
 
 static void knx_collect(void);
 
-/* Sends one GroupValueWrite and reports it as !knx.tx. */
-static void knx_send_write(uint16_t ga, uint8_t val)
+/* Sends one GroupValueWrite and reports it as !knx.tx: the 6-bit val when
+ * ndata is 0, else the ndata octets in data. */
+static void knx_send_write(uint16_t ga, uint8_t val, const uint8_t *data, uint8_t ndata)
 {
     uint8_t f[KNX_FRAME_MAX];
     uint8_t idle = 0;
-    uint8_t sent = KNX_Test_SessionSendGroupWrite(knx_src, ga, val,
-                                                  f, (uint8_t)sizeof(f), &idle);
+    uint8_t sent = (ndata == 0u)
+        ? KNX_Test_SessionSendGroupWrite(knx_src, ga, val, f, (uint8_t)sizeof(f), &idle)
+        : KNX_Test_SessionSendGroupWriteData(knx_src, ga, data, ndata,
+                                             f, (uint8_t)sizeof(f), &idle);
     if (sent != 0u) {
         char line[PORTTOOL_REPLY_MAX];
         char addr[16];
@@ -259,8 +264,16 @@ static void knx_send_write(uint16_t ga, uint8_t val)
 
         knx_tx_frames++;
         knx_ga_text(ga, addr, sizeof(addr));
-        PortCmd_Append(line, sizeof(line), &k, "n=%u dst=%s val=%u idle=%u raw=",
-                       (unsigned)sent, addr, (unsigned)val, (unsigned)idle);
+        PortCmd_Append(line, sizeof(line), &k, "n=%u dst=%s val=", (unsigned)sent, addr);
+        if (ndata == 0u) {
+            PortCmd_Append(line, sizeof(line), &k, "%u", (unsigned)val);
+        } else {
+            PortCmd_Append(line, sizeof(line), &k, "x");
+            for (uint8_t i = 0; i < ndata; i++) {
+                PortCmd_Append(line, sizeof(line), &k, "%02X", (unsigned)data[i]);
+            }
+        }
+        PortCmd_Append(line, sizeof(line), &k, " idle=%u raw=", (unsigned)idle);
         for (uint8_t i = 0; i < sent; i++) {
             PortCmd_Append(line, sizeof(line), &k, "%s%02X",
                            (i == 0u) ? "" : ".", (unsigned)f[i]);
@@ -271,8 +284,18 @@ static void knx_send_write(uint16_t ga, uint8_t val)
     knx_collect();
 }
 
-/* tx=main/middle/sub:value, value 0..63 (the APCI octet's 6 bits). */
-static int knx_parse_tx(const char *s, uint16_t *ga, uint8_t *val)
+static int knx_hex_digit(char c)
+{
+    if ((c >= '0') && (c <= '9')) { return c - '0'; }
+    if ((c >= 'A') && (c <= 'F')) { return c - 'A' + 10; }
+    if ((c >= 'a') && (c <= 'f')) { return c - 'a' + 10; }
+    return -1;
+}
+
+/* tx=main/middle/sub:value, value 0..63 (the APCI octet's 6 bits), or
+ * tx=main/middle/sub:x<hex>, 1..KNX_DATA_MAX data octets (*ndata > 0). */
+static int knx_parse_tx(const char *s, uint16_t *ga, uint8_t *val,
+                        uint8_t *data, uint8_t *ndata)
 {
     char g[24];
     const char *colon = strchr(s, ':');
@@ -290,6 +313,22 @@ static int knx_parse_tx(const char *s, uint16_t *ga, uint8_t *val)
     if (!knx_parse_ga(g, ga)) {
         return 0;
     }
+    *ndata = 0u;
+    if ((colon[1] == 'x') || (colon[1] == 'X')) {
+        const char *p = colon + 2;
+        uint32_t len = (uint32_t)strlen(p);
+        if ((len == 0u) || ((len % 2u) != 0u) || ((len / 2u) > KNX_DATA_MAX)) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < len / 2u; i++) {
+            int hi = knx_hex_digit(p[2u * i]);
+            int lo = knx_hex_digit(p[(2u * i) + 1u]);
+            if ((hi < 0) || (lo < 0)) { return 0; }
+            data[i] = (uint8_t)((hi << 4) | lo);
+        }
+        *ndata = (uint8_t)(len / 2u);
+        return 1;
+    }
     for (const char *p = colon + 1; *p != '\0'; p++) {
         if ((*p < '0') || (*p > '9')) { return 0; }
         v = (v * 10u) + (uint32_t)(*p - '0');
@@ -304,6 +343,8 @@ static int knx_set(const char *args, char *err, uint32_t err_len)
     char probe[64];
     uint16_t ga = 0u;
     uint8_t val = 0u;
+    uint8_t data[KNX_DATA_MAX];
+    uint8_t ndata = 0u;
     int tx = PortCmd_GetStr(args, "tx", probe, sizeof(probe));
 
     /* Checked before anything is applied: a refused line changes nothing. */
@@ -311,16 +352,16 @@ static int knx_set(const char *args, char *err, uint32_t err_len)
         snprintf(err, err_len, "tx= is for mode=frames only");
         return 0;
     }
-    if (tx && !knx_parse_tx(probe, &ga, &val)) {
+    if (tx && !knx_parse_tx(probe, &ga, &val, data, &ndata)) {
         snprintf(err, err_len,
-                 "tx=\"%s\" must be <main/middle/sub>:<value 0..63>", probe);
+                 "tx=\"%s\" must be <main/middle/sub>:<value 0..63> or :x<1..6 hex octets>", probe);
         return 0;
     }
     if (!knx_apply(args, err, err_len)) {
         return 0;
     }
     if (tx) {
-        knx_send_write(ga, val);
+        knx_send_write(ga, val, data, ndata);
     }
     return 1;
 }
@@ -485,7 +526,7 @@ static void knx_tick(uint32_t now_ms)
         if (knx_val_toggle) {
             knx_val = (uint8_t)(knx_val ^ 1u);
         }
-        knx_send_write(knx_ga, knx_val);
+        knx_send_write(knx_ga, knx_val, NULL, 0u);
     }
 
     KNX_Test_SessionStats(&st);

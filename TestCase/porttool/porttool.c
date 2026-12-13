@@ -19,7 +19,14 @@
 
 #if PORTTOOL_ENABLE
 
-#define PORTTOOL_VERSION "0.18.18"
+#define PORTTOOL_VERSION "0.18.19"
+/* The simulated board (PortTool's sim_main.c) may claim another version, to
+ * stand in for a board with older firmware (decision 229). Never on a board. */
+#ifdef PORTTOOL_SIM_VERSION
+static const char porttool_version_built[] = PORTTOOL_VERSION;
+#undef PORTTOOL_VERSION
+#define PORTTOOL_VERSION PORTTOOL_SIM_VERSION
+#endif
 
 /* Each porttool_<name>.c defines one of these. */
 extern porttool_port_t porttool_ain;

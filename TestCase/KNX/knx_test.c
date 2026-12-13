@@ -544,6 +544,30 @@ static uint8_t knx_build_group_write(uint8_t *f, uint16_t src, uint16_t ga,
 	return 9u;
 }
 
+/* The same GroupValueWrite carrying n data octets after the APCI octet
+ * (DPT 9 temperature and the like, decision 220); n is 1..KNX_DATA_MAX. */
+static uint8_t knx_build_group_write_data(uint8_t *f, uint16_t src, uint16_t ga,
+                                          const uint8_t *data, uint8_t n)
+{
+	uint8_t x = 0u;
+	uint8_t len;
+
+	if (n > KNX_DATA_MAX) { n = KNX_DATA_MAX; }
+	f[0] = 0xBCu;
+	f[1] = (uint8_t) (src >> 8);
+	f[2] = (uint8_t) (src & 0xFFu);
+	f[3] = (uint8_t) (ga >> 8);
+	f[4] = (uint8_t) (ga & 0xFFu);
+	f[5] = (uint8_t) (0xE0u | ((n + 1u) & 0x0Fu));   /* APDU length: APCI + data */
+	f[6] = 0x00u;
+	f[7] = 0x80u;                                   /* GroupValueWrite, no short value */
+	for (uint8_t i = 0u; i < n; i++) { f[8u + i] = data[i]; }
+	len = (uint8_t) (8u + n);
+	for (uint8_t i = 0u; i < len; i++) { x ^= f[i]; }
+	f[len] = (uint8_t) ~x;
+	return (uint8_t) (len + 1u);
+}
+
 /* The whole frame goes to the bit engine in one piece, so the inter-character
  * gap stays at the two idle bits the encoding already carries instead of
  * whatever the main loop takes to re-arm. */
@@ -1015,6 +1039,30 @@ uint8_t KNX_Test_SessionSendGroupWrite(uint16_t src, uint16_t ga, uint8_t value,
     knx_send_frame(frame, n);
     for (uint8_t i = 0u; i < n; i++) { out[i] = frame[i]; }
     return n;
+}
+
+uint8_t KNX_Test_SessionSendGroupWriteData(uint16_t src, uint16_t ga,
+                                           const uint8_t *data, uint8_t n,
+                                           uint8_t *out, uint8_t cap,
+                                           uint8_t *bus_was_idle)
+{
+    uint8_t frame[KNX_FRAME_MAX];
+    uint8_t len;
+    uint8_t idle;
+
+    if ((n == 0u) || (n > KNX_DATA_MAX)) {
+        return 0u;
+    }
+    len = knx_build_group_write_data(frame, src, ga, data, n);
+    if (cap < len) {
+        return 0u;
+    }
+    idle = knx_wait_bus_idle();
+    if (bus_was_idle != NULL) { *bus_was_idle = idle; }
+
+    knx_send_frame(frame, len);
+    for (uint8_t i = 0u; i < len; i++) { out[i] = frame[i]; }
+    return len;
 }
 
 void KNX_Test_SessionStats(knx_session_stats_t *out)

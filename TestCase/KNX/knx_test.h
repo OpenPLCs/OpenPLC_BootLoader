@@ -204,6 +204,15 @@ uint8_t  KNX_Test_SessionSendGroupWrite(uint16_t src, uint16_t ga, uint8_t value
                                         uint8_t *out, uint8_t cap,
                                         uint8_t *bus_was_idle);
 
+/* The same with n data octets after the APCI octet instead of the 6-bit value
+ * (DPT 9 temperature and the like, decision 220). n is 1..KNX_DATA_MAX;
+ * returns 0 for any other n. ⚠️ Spins for about 1.35 ms per octet. */
+#define KNX_DATA_MAX       6u
+uint8_t  KNX_Test_SessionSendGroupWriteData(uint16_t src, uint16_t ga,
+                                            const uint8_t *data, uint8_t n,
+                                            uint8_t *out, uint8_t cap,
+                                            uint8_t *bus_was_idle);
+
 void KNX_Test_SessionStats(knx_session_stats_t *out);
 
 /* ---- Diagnostics, for pt.run knx.edges / knx.hist / knx.pullup ----------
