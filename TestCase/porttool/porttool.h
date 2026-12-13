@@ -281,6 +281,15 @@ int PortTool_PortRunning(const char *name);
  * superloop pass. Lives in porttool_eth.c. */
 void PortEth_Poll(void);
 
+/* Superloop passes, and the longest time Ethernet went unserviced in
+ * microseconds, since the last call; both start over. The eth frame reports
+ * them (loop_hz, eth_wait_max_us). 0 and 0 in the host build. */
+void PortTool_LoopTake(uint32_t *passes, uint32_t *eth_wait_max_us);
+
+/* The console's printf sink (main.c __io_putchar): queued, sent by UART4's
+ * interrupt. Board build only. */
+void PortTool_TxPut(uint8_t c);
+
 /* Brings lwIP up once (MX_LWIP_Init is once-only) and applies the eth
  * session's addressing; 0 with the reason in err when there is no default
  * interface. Lives in porttool_eth.c. */

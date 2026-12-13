@@ -19,7 +19,7 @@
 
 #if PORTTOOL_ENABLE
 
-#define PORTTOOL_VERSION "0.18.19"
+#define PORTTOOL_VERSION "0.19.0"
 /* The simulated board (PortTool's sim_main.c) may claim another version, to
  * stand in for a board with older firmware (decision 229). Never on a board. */
 #ifdef PORTTOOL_SIM_VERSION
@@ -116,10 +116,74 @@ static const char *line_suffix(void)
     return buf;
 }
 
-/* No reply is in flight here: printf's HAL_UART_Transmit returns only after
- * TC, so the announcing reply's last byte is already on the wire. */
+#if !PORTTOOL_HOST_TEST
+/* The console's transmit side: printf queues here (PortTool_TxPut, from
+ * __io_putchar in main.c) and UART4's interrupt sends, in order. A printf that
+ * waited for the wire held the superloop for over 10 ms per frame; that is
+ * longer than the Ethernet Rx descriptors last at 100 Mbit/s (decision 254).
+ * 4 KiB holds the longest reply (pt.caps, ~3.5 KiB); a full ring waits for
+ * room, so nothing is lost, only delayed. */
+#define TX_RING_SIZE 4096U
+static uint8_t tx_ring[TX_RING_SIZE];
+static volatile uint32_t tx_head, tx_tail;
+static volatile uint8_t tx_irq_ready;   /* set once UART4's interrupt is on */
+
+void PortTool_TxPut(uint8_t c)
+{
+    uint32_t next;
+
+    if (!tx_irq_ready) {
+        /* Before PortTool_Run: nothing drains the ring yet. */
+        (void)HAL_UART_Transmit(&huart4, &c, 1, 10);
+        return;
+    }
+    if ((__get_IPSR() != 0U) || (__get_PRIMASK() != 0U)) {
+        /* In a handler (a fault report) or with interrupts off, UART4's
+         * interrupt may not run: send what is queued, in order, then this
+         * character, by polling - with interrupts off, so the handler never
+         * takes from the ring at the same time. */
+        uint32_t pm = __get_PRIMASK();
+        __disable_irq();
+        while (tx_tail != tx_head) {
+            while ((UART4->ISR & USART_ISR_TXE_TXFNF) == 0U) {
+            }
+            UART4->TDR = tx_ring[tx_tail];
+            tx_tail = (tx_tail + 1U) % TX_RING_SIZE;
+        }
+        while ((UART4->ISR & USART_ISR_TXE_TXFNF) == 0U) {
+        }
+        UART4->TDR = c;
+        __set_PRIMASK(pm);
+        return;
+    }
+    next = (tx_head + 1U) % TX_RING_SIZE;
+    while (next == tx_tail) {
+        /* full: the interrupt drains it */
+    }
+    tx_ring[tx_head] = c;
+    tx_head = next;
+    UART4->CR1 |= USART_CR1_TXEIE_TXFNFIE;
+}
+
+/* Until everything queued is on the wire, last stop bit included. */
+static void tx_flush(void)
+{
+    while (tx_irq_ready && (tx_head != tx_tail)) {
+    }
+    while ((UART4->ISR & USART_ISR_TC) == 0U) {
+    }
+}
+#else
+static void tx_flush(void)
+{
+}
+#endif /* !PORTTOOL_HOST_TEST */
+
+/* The announcing reply goes out at the old rate first: tx_flush waits until
+ * its last byte is on the wire. */
 static void line_set(uint32_t baud)
 {
+    tx_flush();
     huart4.Init.BaudRate = baud;
     (void)HAL_UART_Init(&huart4);
     __HAL_UART_ENABLE_IT(&huart4, UART_IT_RXNE);
@@ -790,11 +854,22 @@ static void poll_command(void)
 
 /* The command port's receive interrupt. Here, not in the CubeMX-generated
  * stm32h7xx_it.c; enabling UART4's IRQ in the .ioc would fail the link loudly.
- * Raw registers, not HAL_UART_IRQHandler: printf's HAL_UART_Transmit is usually
- * using huart4's handle state when this fires. */
+ * Raw registers, not HAL_UART_IRQHandler. Receives into rx_ring and sends
+ * from tx_ring (PortTool_TxPut). */
 void UART4_IRQHandler(void)
 {
     uint32_t isr = UART4->ISR;
+
+#if !PORTTOOL_HOST_TEST
+    if ((UART4->CR1 & USART_CR1_TXEIE_TXFNFIE) && (isr & USART_ISR_TXE_TXFNF)) {
+        if (tx_tail != tx_head) {
+            UART4->TDR = tx_ring[tx_tail];
+            tx_tail = (tx_tail + 1U) % TX_RING_SIZE;
+        } else {
+            UART4->CR1 &= ~USART_CR1_TXEIE_TXFNFIE;
+        }
+    }
+#endif
 
     if (isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE)) {
         UART4->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF;
@@ -852,14 +927,59 @@ static void tick_sessions(uint32_t now_ms)
     }
 }
 
+/* Superloop passes, and the longest stretch with Ethernet not serviced (from
+ * the end of one PortEth_Poll to the start of the next, CPU cycles by DWT),
+ * since the last PortTool_LoopTake. At full rate the 32 Rx descriptors fill in
+ * about 4 ms: a session that keeps the loop away longer than that loses frames
+ * and stalls a TCP download (decision 254). Time spent inside PortEth_Poll
+ * does not count - a full-rate echo spends milliseconds there in one call,
+ * taking frames off the descriptors all the while. */
+static uint32_t loop_passes;
+static uint32_t eth_wait_max_cycles;
+#if !PORTTOOL_HOST_TEST
+static uint32_t eth_poll_end;
+#endif
+
+void PortTool_LoopTake(uint32_t *passes, uint32_t *eth_wait_max_us)
+{
+#if !PORTTOOL_HOST_TEST
+    *passes = loop_passes;
+    *eth_wait_max_us = eth_wait_max_cycles / (SystemCoreClock / 1000000U);
+#else
+    *passes = 0U;
+    *eth_wait_max_us = 0U;
+#endif
+    loop_passes = 0U;
+    eth_wait_max_cycles = 0U;
+}
+
+/* PortEth_Poll, timing the wait since the last one. */
+static void poll_eth(void)
+{
+#if !PORTTOOL_HOST_TEST
+    uint32_t waited = DWT->CYCCNT - eth_poll_end;
+
+    if (waited > eth_wait_max_cycles) {
+        eth_wait_max_cycles = waited;
+    }
+#endif
+    PortEth_Poll();
+#if !PORTTOOL_HOST_TEST
+    eth_poll_end = DWT->CYCCNT;
+#endif
+}
+
 void PortTool_Run(void)
 {
     /* Priority 6 preempts the HAL timebase (TIM6, TICK_INT_PRIORITY 15); the
-     * handler is a few register accesses. Only RXNE: transmit stays polled so
-     * printf and frames keep their order. */
+     * handler is a few register accesses. Both directions: receive into
+     * rx_ring, send from tx_ring, so printf and frames keep their order. */
     HAL_NVIC_SetPriority(UART4_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(UART4_IRQn);
     __HAL_UART_ENABLE_IT(&huart4, UART_IT_RXNE);
+#if !PORTTOOL_HOST_TEST
+    tx_irq_ready = 1U;   /* from here printf queues */
+#endif
 
     printf("\r\n=== port tool %s ===\r\n"
            "Lines starting with ! are pushed samples; everything else is log.\r\n"
@@ -873,13 +993,27 @@ void PortTool_Run(void)
     PortAge_Boot(HAL_GetTick());   /* an unfinished aging task resumes on power-up */
     PortUsb_Boot();
 
+#if !PORTTOOL_HOST_TEST
+    /* The M7's DWT counts only once unlocked. */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->LAR = 0xC5ACCE55U;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    eth_poll_end = DWT->CYCCNT;
+#endif
+
     for (;;) {
         uint32_t now = HAL_GetTick();
 
+        loop_passes++;
+
         hold_check(now);
+        /* Ethernet first as well as after: an ACK that came in frees send
+         * buffer before the source pump runs in the same pass. */
+        poll_eth();
         tick_sessions(now);
         PortAge_Tick(now);
-        PortEth_Poll();
+        poll_eth();
         poll_command();
         line_apply(now);
         line_check(now);

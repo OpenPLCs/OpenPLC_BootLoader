@@ -25,12 +25,18 @@
 //
 // Frame:
 //   !eth t=48213 seq=1 rx=1 miss=0 ip=192.168.1.50 link=1 conn=1 mode=echo
-//        port=5000 rx_bytes=0 tx_bytes=0 kbps=0 drop=0
+//        port=5000 rx_bytes=0 tx_bytes=0 kbps=0 drop=0 loop_hz=310000 eth_wait_max_us=300
 //
 // drop= is bytes mirror mode could not send back; it stays 0, since unsent
 // bytes are held unacknowledged and the peer's window stops first.
 //
 // rx_bytes/tx_bytes are totals since start; kbps is the last period only.
+//
+// loop_hz / eth_wait_max_us: superloop passes per second, and the longest time
+// the loop stayed away from Ethernet, over the last period (PortTool_LoopTake).
+// At 100 Mbit/s the 32 Rx descriptors hold ~4 ms of frames; away longer than
+// that, frames drop and a TCP download stalls (decision 254). 0 in the host
+// build.
 //
 // A static ip= assumes a /24 with the gateway at .1 (a test bench without DHCP).
 
@@ -84,15 +90,20 @@ static int eth_lwip_started;    /* MX_LWIP_Init has run - it may only run once *
 static porttool_stream_t eth_io;
 static uint32_t eth_drop;
 
-/* Mirror backlog. Bytes held here are not yet tcp_recved, so the advertised
- * window never lets the peer send more than this holds. */
+/* Mirror backlog, a ring: eth_mirror_len bytes from eth_mirror_head. Bytes
+ * held here are not yet tcp_recved, so the advertised window never lets the
+ * peer send more than this holds. A ring, not a buffer shifted down after
+ * each send: that memmove of up to 64 KiB ran once per received segment, up
+ * to 32 times in one superloop pass - 12-20 ms (decision 254). */
 static uint8_t  eth_mirror_buf[TCP_WND];
+static uint32_t eth_mirror_head;
 static uint32_t eth_mirror_len;
 
 static porttool_echo_t eth_echo;
 
 /* What source mode pushes; only the rate matters. */
-static const char eth_filler[256] = { 0 };
+/* One whole segment per tcp_write, so each write fills a segment (decision 254). */
+static const char eth_filler[TCP_MSS] = { 0 };
 
 static void eth_take_echo(const uint8_t *data, uint16_t len)
 {
@@ -130,25 +141,38 @@ static int eth_close_client(struct tcp_pcb *pcb)
  * opens the receive window by that much. */
 static void eth_mirror_drain(void)
 {
-    u16_t room;
-    u16_t n;
+    uint32_t room;
+    uint32_t want;
+    uint32_t sent = 0U;
 
     if ((eth_client_pcb == NULL) || (eth_mirror_len == 0U)) {
         return;
     }
     room = tcp_sndbuf(eth_client_pcb);
-    n = (eth_mirror_len < room) ? (u16_t)eth_mirror_len : room;
-    if (n == 0U) {
-        return;
+    want = (eth_mirror_len < room) ? eth_mirror_len : room;
+
+    /* At most two pieces: up to the end of the ring, then from its start. */
+    while (sent < want) {
+        uint32_t at = (eth_mirror_head + sent) % sizeof(eth_mirror_buf);
+        uint32_t n = want - sent;
+
+        if (n > sizeof(eth_mirror_buf) - at) {
+            n = sizeof(eth_mirror_buf) - at;
+        }
+        if (tcp_write(eth_client_pcb, eth_mirror_buf + at, (u16_t)n,
+                      TCP_WRITE_FLAG_COPY) != ERR_OK) {
+            break;
+        }
+        sent += n;
     }
-    if (tcp_write(eth_client_pcb, eth_mirror_buf, n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+    if (sent == 0U) {
         return;
     }
     tcp_output(eth_client_pcb);
-    tcp_recved(eth_client_pcb, n);
-    PortTool_StreamTx(&eth_io, n);
-    eth_mirror_len -= n;
-    memmove(eth_mirror_buf, eth_mirror_buf + n, eth_mirror_len);
+    tcp_recved(eth_client_pcb, (u16_t)sent);
+    PortTool_StreamTx(&eth_io, sent);
+    eth_mirror_head = (eth_mirror_head + sent) % sizeof(eth_mirror_buf);
+    eth_mirror_len -= sent;
 }
 
 static err_t eth_recv_cb(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -186,8 +210,16 @@ static err_t eth_recv_cb(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     if (eth_mode == ETH_MODE_MIRROR) {
         uint32_t room = (uint32_t)sizeof(eth_mirror_buf) - eth_mirror_len;
         uint32_t take = (p->tot_len < room) ? p->tot_len : room;
+        uint32_t tail = (eth_mirror_head + eth_mirror_len) % sizeof(eth_mirror_buf);
+        uint32_t first = sizeof(eth_mirror_buf) - tail;
 
-        pbuf_copy_partial(p, eth_mirror_buf + eth_mirror_len, (u16_t)take, 0);
+        if (first > take) {
+            first = take;
+        }
+        pbuf_copy_partial(p, eth_mirror_buf + tail, (u16_t)first, 0);
+        if (take > first) {
+            pbuf_copy_partial(p, eth_mirror_buf, (u16_t)(take - first), (u16_t)first);
+        }
         eth_mirror_len += take;
         if (take < p->tot_len) {
             /* Only a peer ignoring the advertised window gets here. */
@@ -391,6 +423,11 @@ static int eth_start(const char *args, char *err, uint32_t err_len)
     eth_drop         = 0;
     eth_mirror_len   = 0;
     eth_due_ms       = HAL_GetTick();
+    {
+        /* The first frame's loop figures cover this session only. */
+        uint32_t passes, wait_us;
+        PortTool_LoopTake(&passes, &wait_us);
+    }
     return 1;
 }
 
@@ -484,6 +521,7 @@ static void eth_tick(uint32_t now_ms)
     char line[32];
     uint32_t n;
     int link;
+    uint32_t loop_passes, eth_wait_max_us;
 
     if (eth_mode == ETH_MODE_SOURCE) {
         eth_pump();
@@ -514,11 +552,12 @@ static void eth_tick(uint32_t now_ms)
     }
 
     link = (netif_default != NULL) && netif_is_link_up(netif_default);
+    PortTool_LoopTake(&loop_passes, &eth_wait_max_us);
 
     n = PortTool_EchoFields(&eth_echo, body, sizeof(body));
     PortCmd_Append(body, sizeof(body), &n,
                    " ip=%s link=%d conn=%d mode=%s port=%lu"
-                   " rx_bytes=%lu tx_bytes=%lu kbps=%lu drop=%lu",
+                   " rx_bytes=%lu tx_bytes=%lu kbps=%lu drop=%lu loop_hz=%lu eth_wait_max_us=%lu",
                    (netif_default != NULL) ? ip4addr_ntoa(netif_ip4_addr(netif_default))
                                            : "0.0.0.0",
                    link,
@@ -528,7 +567,9 @@ static void eth_tick(uint32_t now_ms)
                    (unsigned long)eth_io.rx_bytes,
                    (unsigned long)eth_io.tx_bytes,
                    (unsigned long)PortTool_StreamKbps(&eth_io, eth_period_ms),
-                   (unsigned long)eth_drop);
+                   (unsigned long)eth_drop,
+                   (unsigned long)((uint64_t)loop_passes * 1000U / eth_period_ms),
+                   (unsigned long)eth_wait_max_us);
 
     PortTool_Frame("eth", "%s", body);
 }

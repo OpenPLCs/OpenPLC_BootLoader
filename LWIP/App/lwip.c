@@ -30,6 +30,7 @@
 /* USER CODE BEGIN 0 */
 #include <stdio.h>
 #include "IAP_config.h"
+#include "eth_tx_nowait.h"
 
 /* Announce the address whenever it changes. tcp_server_start() runs before DHCP
  * has answered, so the listening banner cannot carry it. */
@@ -118,6 +119,7 @@ void MX_LWIP_Init(void)
 
 /* USER CODE BEGIN 3 */
   netif_set_status_callback(&gnetif, ethernet_addr_status_updated);
+  EthTxNoWait_Install(&gnetif);   /* IAPServer/eth_tx_nowait.h */
 /* USER CODE END 3 */
 }
 
@@ -162,6 +164,7 @@ static void Ethernet_Link_Periodic_Handle(struct netif *netif)
 void MX_LWIP_Process(void)
 {
 /* USER CODE BEGIN 4_1 */
+  EthTxNoWait_Release();
 /* USER CODE END 4_1 */
   ethernetif_input(&gnetif);
 

@@ -151,7 +151,7 @@ PUTCHAR_PROTOTYPE {
 	itm_putchar_bounded((uint8_t) ch);
 	boot_log_putc((char) ch);
 #if PORTTOOL_ENABLE
-	(void) HAL_UART_Transmit(&huart4, (uint8_t*) &ch, 1, 10);
+	PortTool_TxPut((uint8_t) ch);   /* queued; UART4's interrupt sends it */
 #endif
 	return ch;
 }
@@ -608,7 +608,7 @@ void MPU_Config(void)
   */
   MPU_InitStruct.Number = MPU_REGION_NUMBER2;
   MPU_InitStruct.BaseAddress = 0x30020000;
-  MPU_InitStruct.Size = MPU_REGION_SIZE_256B;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_2KB;
   MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
   MPU_InitStruct.IsShareable = MPU_ACCESS_SHAREABLE;
   MPU_InitStruct.IsBufferable = MPU_ACCESS_BUFFERABLE;

@@ -29,12 +29,6 @@
 /* Long enough for "PT 4294967295\n". */
 #define RS485_LINE_MAX 24U
 
-/* How long the tick keeps reading after sending, waiting for the reply. */
-#define RS485_REPLY_WINDOW_MS 20U
-
-/* A second bound, in iterations, for the host harness whose clock does not
- * move; on a board the time bound ends the loop first. */
-#define RS485_REPLY_MAX_SPINS 200000U
 
 static uint32_t rs485_baud = PORT_RS485_DEFAULT_BAUD;
 static uint32_t rs485_period_ms = 3000U;
@@ -177,23 +171,14 @@ static void rs485_tick(uint32_t now_ms)
 
     PortTool_EchoTick(&rs485_echo);
 
-    /* Sent on the pair under test; the other end sends it straight back. */
+    /* Sent on the pair under test; the other end sends it straight back. The
+     * reply lands in the driver's interrupt-fed ring and is taken by
+     * rs485_drain() on a later pass, so nothing waits here. A 20 ms spin for
+     * the reply used to sit here (from when a frame's printf could overrun the
+     * USART); it stalled the Ethernet download to nothing (decision 254). The
+     * frame is the same either way: rx moves at the next EchoTick. */
     n = PortTool_EchoLine(&rs485_echo, out, sizeof(out));
     (void)PortRs485_Send((const uint8_t *)out, (uint16_t)n);
-
-    /* Take the reply here in a bounded spin, so a frame's printf (over 10 ms)
-     * cannot sit inside the receive window and overrun the USART. */
-    {
-        uint32_t until = HAL_GetTick() + RS485_REPLY_WINDOW_MS;
-        uint32_t spins = RS485_REPLY_MAX_SPINS;
-
-        while ((spins-- > 0u) && ((int32_t)(HAL_GetTick() - until) < 0)) {
-            rs485_drain();
-            if (rs485_echo.have) {
-                break;      /* the number came back - no need to spin on */
-            }
-        }
-    }
 
     n = PortTool_EchoFields(&rs485_echo, body, sizeof(body));
     PortCmd_Append(body, sizeof(body), &n, " baud=%lu rxbytes=%lu junk=%lu overrun=%lu",
