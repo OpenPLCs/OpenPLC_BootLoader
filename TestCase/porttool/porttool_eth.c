@@ -38,7 +38,8 @@
 // that, frames drop and a TCP download stalls (decision 254). 0 in the host
 // build.
 //
-// A static ip= assumes a /24 with the gateway at .1 (a test bench without DHCP).
+// A static ip= keeps the mask and gateway DHCP gave; with none (a test bench
+// without DHCP) it assumes a /24 with the gateway at .1.
 
 #include "porttool.h"
 #include "porttool_cmd.h"
@@ -282,11 +283,19 @@ int PortEth_LwipUp(char *err, uint32_t err_len)
     if (eth_static) {
         ip4_addr_t mask, gw;
 
+        /* Keep the mask and gateway the network gave by DHCP when there are
+         * any: a fixed address on that network must reach the same PCs. A
+         * forced /24 cut the board off from a PC in 10.32.2.x while it sat at
+         * 10.32.1.115 on a wider LAN (2026-12-15). Without DHCP (a bare bench)
+         * fall back to a /24 with the gateway at .1. */
+        mask = *netif_ip4_netmask(netif_default);
+        gw = *netif_ip4_gw(netif_default);
+        if (ip4_addr_isany_val(mask)) {
+            IP4_ADDR(&mask, 255, 255, 255, 0);
+            ip4_addr_set_u32(&gw, (ip4_addr_get_u32(&eth_static_addr) & PP_HTONL(0xFFFFFF00UL))
+                                  | PP_HTONL(1UL));
+        }
         dhcp_stop(netif_default);
-        IP4_ADDR(&mask, 255, 255, 255, 0);
-        gw = eth_static_addr;
-        ip4_addr_set_u32(&gw, (ip4_addr_get_u32(&eth_static_addr) & PP_HTONL(0xFFFFFF00UL))
-                              | PP_HTONL(1UL));
         netif_set_addr(netif_default, &eth_static_addr, &mask, &gw);
     } else if (dhcp_supplied_address(netif_default) == 0) {
         /* Restart negotiation: a previous static setting stopped the client. */

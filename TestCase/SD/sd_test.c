@@ -12,6 +12,7 @@
 #include "sd_test.h"
 #include "main.h"
 #include "rtc.h"
+#include "port_rtc.h"   /* the single coherent RTC read, TODO #122 */
 #include "ff.h"
 #include "ff_gen_drv.h"
 #include <stdio.h>
@@ -250,10 +251,9 @@ DWORD get_fattime(void)
         MX_RTC_Init();
     }
     if (hrtc.State == HAL_RTC_STATE_READY) {
-        /* Time before date: reading the time locks the shadow registers until
-         * the date is read (RM0433 RTC). */
-        (void)HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
-        (void)HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
+        /* One coherent read, shared with rtc.read; shadow-bypass keeps the
+         * clock from sticking (TODO #122, see port_rtc.h). */
+        PortRtc_ReadConsistent(&t, &d);
     }
     if ((d.Month == 0U) || (d.Date == 0U)) {
         d.Month = 1U;

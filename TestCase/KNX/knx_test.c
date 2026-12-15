@@ -111,7 +111,7 @@ static volatile uint16_t s_edgeHead, s_edgeTail;
 static volatile uint32_t s_edgeDropped;
 static volatile uint8_t  s_edgeLog;
 
-/* Rising-edge timestamps feeding the TP1 character decoder */
+/* Pulse-start (falling-edge) timestamps feeding the TP1 character decoder */
 static volatile uint16_t s_pulseRing[KNX_PULSE_RING];
 static volatile uint16_t s_pulseHead, s_pulseTail;
 static volatile uint32_t s_pulseDropped;   /* decoder starved */
@@ -305,9 +305,19 @@ void TIM1_CC_IRQHandler(void)
 
 	s_lastEdgeMs = HAL_GetTick();
 
-	if (level != 0u) {
-		/* Rising edge: the STKNX receiver reports an active pulse. */
-		s_rxRise    = now;
+	/* /KNX_RX is active low: an active pulse drives PA10 LOW, so the pulse
+	 * STARTS on the falling edge and ENDS on the rising edge (traced in
+	 * HARDWARE-FACTS.md "KNX 接口", measured 2026-09-09; the reference stack
+	 * captures the same falling edge, KNX-TP-DATA-LINK.md). The old code took
+	 * the rising edge as the pulse start - that is the pulse end, 35 us late -
+	 * which swapped the w_avg (pulse width) and d_avg (TX->RX delay) roles and
+	 * fed the decoder pulse-end timestamps. Decoding still worked because the
+	 * 35 us offset is the same on every pulse and the decoder only uses
+	 * relative offsets, but width, delay and collision timing were all wrong
+	 * (TODO #26). Feeding the true pulse start fixes them. */
+	if (level == 0u) {
+		/* Falling edge: the active pulse begins here. */
+		s_rxRise    = now;      /* pulse-start timestamp */
 		s_rxInPulse = 1u;
 		s_rxPulses++;
 		s_rxSeen    = 1u;
@@ -329,6 +339,7 @@ void TIM1_CC_IRQHandler(void)
 			s_pulseDropped++;
 		}
 	} else if (s_rxInPulse != 0u) {
+		/* Rising edge: the active pulse ends here, so now - start is its width. */
 		uint32_t w = (uint32_t) ((uint16_t) (now - s_rxRise));
 		s_rxInPulse = 0u;
 		if (w < (4u * KNX_BIT_US)) {
@@ -339,7 +350,7 @@ void TIM1_CC_IRQHandler(void)
 			knx_hist_add(s_wHist, KNX_W_EDGES, w);
 		}
 	} else {
-		/* falling edge with no matching rise - nothing to measure */
+		/* rising edge with no matching fall - nothing to measure */
 	}
 
 	if (s_edgeLog != 0u) {
@@ -498,13 +509,34 @@ static void knx_tx_set_continuous(uint8_t on)
 }
 
 /* Queue a bit pattern (1 = active pulse) and wait for the engine to finish. */
+/* Non-blocking by default (TODO #128, decision 254): the TIM12 update ISR
+ * already walks the bit pattern, so loading it and returning keeps one
+ * superloop pass out of KNX to a few microseconds instead of the ~1.35 ms a
+ * character (or ~12 ms a frame) used to spin here. The Ethernet path must get
+ * the loop back within 4 ms (decision 254). Define KNX_TX_BLOCKING=1 to restore
+ * the old spin-until-sent path if the asynchronous send needs that on-board. */
+#ifndef KNX_TX_BLOCKING
+#define KNX_TX_BLOCKING 0
+#endif
+
 static void knx_tx_send_bits(const uint8_t *bits, uint16_t len)
 {
-	uint32_t start;
-
 	if (len > KNX_TX_BITS_MAX) {
 		len = KNX_TX_BITS_MAX;
 	}
+
+	/* A new pattern must not overwrite one still going out. At the session
+	 * periods used (>= 50 ms) the engine is always idle again by the next send,
+	 * so this guard never actually fires there. */
+	if (s_txMode == KNX_TX_SEQ) {
+#if KNX_TX_BLOCKING
+		uint32_t w = HAL_GetTick();
+		while ((s_txDone == 0u) && ((HAL_GetTick() - w) < 500u)) { }
+#else
+		return;   /* still sending: drop this pattern rather than block */
+#endif
+	}
+
 	for (uint16_t i = 0u; i < len; i++) {
 		s_txBits[i] = bits[i];
 	}
@@ -513,10 +545,14 @@ static void knx_tx_send_bits(const uint8_t *bits, uint16_t len)
 	s_txDone = 0u;
 	s_txMode = KNX_TX_SEQ;
 
-	start = HAL_GetTick();
-	while ((s_txDone == 0u) && ((HAL_GetTick() - start) < 500u)) {
-		/* the update ISR walks the pattern */
+#if KNX_TX_BLOCKING
+	{
+		uint32_t start = HAL_GetTick();
+		while ((s_txDone == 0u) && ((HAL_GetTick() - start) < 500u)) {
+			/* the update ISR walks the pattern */
+		}
 	}
+#endif
 }
 
 /* --- Group-write frame --------------------------------------------------- */
@@ -810,11 +846,12 @@ static void knx_p2_burst(uint32_t pulses)
 
 /* ---- Session entry points, for pt.start knx ----------------------------
  *
- * ⚠️ KNX_Test_SessionSendChar() is NOT free: knx_tx_send_bits() spins until the
- * bit engine has walked the pattern, about 1.35 ms for one 13-bit character at
- * 104 us a bit. That is less than the ~8.7 ms one frame of console output
- * already costs at 115200, so a session sending one character a period is
- * fine - but it is a spin, and calling it faster than that is not. */
+ * KNX_Test_SessionSendChar() queues the character to the timer-driven bit
+ * engine and returns at once (TODO #128): the TIM12 update ISR walks the 13
+ * bits over the next ~1.35 ms while the superloop runs on. The looped-back
+ * character is picked up by a later knx_collect() pass, within the session
+ * period. Build with KNX_TX_BLOCKING=1 to restore the old spin-until-sent
+ * behaviour. */
 
 /* Pins, capture and bit engine, once: the session and the pt.run
  * diagnostics share them. */
@@ -1018,8 +1055,10 @@ uint32_t KNX_Test_SessionPartialFrames(void)
     return s_sesPartial;
 }
 
-/* ⚠️ Spins for about 12 ms - nine characters at 1.35 ms each. Returns the
- * octet count put on the bus, 0 only if out was too small. bus_was_idle says
+/* Queues the whole frame to the bit engine and returns (TODO #128); the ISR
+ * then clocks it out over ~12 ms. Returns the octet count put on the bus, 0
+ * only if out was too small. knx_wait_bus_idle() below still blocks for TP1
+ * arbitration, but returns at once on a quiet bus. bus_was_idle says
  * whether TP1 arbitration found the line quiet; the frame goes out either way,
  * because a bus that never falls quiet must not stall a production test. */
 uint8_t KNX_Test_SessionSendGroupWrite(uint16_t src, uint16_t ga, uint8_t value,

@@ -24,6 +24,7 @@
 #include "port_lse.h"
 #include "port_rs485.h"          /* the PD4/PD5 pin map, shared with the session */
 #include "port_vref.h"
+#include "port_rtc.h"            /* the single coherent RTC read, TODO #122 */
 #include "main.h"
 #include "rtc.h"
 
@@ -83,10 +84,9 @@ static void run_rtc_read(const char *args, char *out, uint32_t len)
         MX_RTC_Init();
     }
 
-    /* Time before date: reading the time locks the shadow registers until the
-     * date is read (RM0433 RTC). */
-    (void)HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
-    (void)HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
+    /* One coherent read for every caller; it releases a shadow lock left
+     * by any reader first, so the clock cannot stick (TODO #122, port_rtc.h). */
+    PortRtc_ReadConsistent(&t, &d);
 
     /* The oscillator the calendar actually counts, read from RCC_BDCR so it
      * cannot disagree with the hardware (LSI: a few percent; LSE: tens of ppm). */

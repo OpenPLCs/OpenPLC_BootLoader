@@ -182,7 +182,9 @@ uint8_t KNX_Test_AckKind(uint8_t octet);
 int  KNX_Test_SessionInit(void);
 void KNX_Test_SessionStatsReset(void);
 
-/* ⚠️ Spins for about 1.35 ms while the bit engine walks the character. */
+/* Non-blocking: queues the character to the timer bit engine and returns
+ * (TODO #128). The looped-back character arrives a few character times later
+ * and is taken by a later poll. KNX_TX_BLOCKING=1 restores the old spin. */
 int  KNX_Test_SessionSendChar(uint8_t b);
 
 /* 1 when a character closed. Never blocks. */
@@ -199,14 +201,16 @@ uint32_t KNX_Test_SessionPartialFrames(void);
 
 /* Builds an L_Data_Standard GroupValueWrite (DPT 1.001) and puts it on the bus
  * as one frame, so the inter-character gap stays the two idle bits the
- * encoding carries. ⚠️ Spins for about 12 ms. Returns the octet count. */
+ * encoding carries. Non-blocking: queued to the timer bit engine (TODO #128);
+ * the ISR clocks it out over ~12 ms. Returns the octet count. */
 uint8_t  KNX_Test_SessionSendGroupWrite(uint16_t src, uint16_t ga, uint8_t value,
                                         uint8_t *out, uint8_t cap,
                                         uint8_t *bus_was_idle);
 
 /* The same with n data octets after the APCI octet instead of the 6-bit value
  * (DPT 9 temperature and the like, decision 220). n is 1..KNX_DATA_MAX;
- * returns 0 for any other n. ⚠️ Spins for about 1.35 ms per octet. */
+ * returns 0 for any other n. Non-blocking: queued to the timer bit engine
+ * (TODO #128). */
 #define KNX_DATA_MAX       6u
 uint8_t  KNX_Test_SessionSendGroupWriteData(uint16_t src, uint16_t ga,
                                             const uint8_t *data, uint8_t n,

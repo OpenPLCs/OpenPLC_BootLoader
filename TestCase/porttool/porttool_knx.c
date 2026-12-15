@@ -18,12 +18,16 @@
 // Frames:
 //   !knx t=48213 seq=1 rx=0 miss=0 mode=loopback bus=ok vcc=1 ok=1 idle=0
 //        pulses=26 dropped=0 chars=2 bad=0 w_avg=35 d_avg=7 quiet_ms=12
+//   !knx.sum t=48213 rx_frames=3 tx_frames=3 crc_raw=3 crc_inv=0 crc_bad=0
+//        acks=3 ack_other=0 partial=0
 //   !knx.rx t=48310 n=9 crc=raw src=15.15.250 dst=1/0/1 apci=gvwrite val=1
 //        raw=BC.FF.FA.08.01.E1.00.81.2F inv=43.00.05.F7.FE.1E.FF.7E.D0
 //   !knx.tx t=48250 n=9 dst=1/0/1 val=1 idle=1 raw=BC.FF.FA.08.01.E1.00.81.2F
 //
 // A received frame is an event on its own line: it would not fit beside the
-// periodic !knx line in PORTTOOL_REPLY_MAX.
+// periodic !knx line in PORTTOOL_REPLY_MAX. For the same reason mode=frames
+// splits its frame-layer counters onto a second !knx.sum line (TODO #137): the
+// combined line ran past PORTTOOL_REPLY_MAX and was truncated.
 //
 // crc= says which reading passes the check octet: raw (as received), inv (only
 // bit-inverted) or bad. Both readings' octets are reported; the RX polarity is
@@ -37,8 +41,10 @@
 // (DECISIONS.md 9). mode=listen never transmits: judge pulses=, chars= and the
 // width statistics.
 //
-// Sending spins about 1.35 ms (KNX_Test_SessionSendChar). w_avg should sit near
-// KNX_PULSE_US (35 us); an unpowered bus reads pulses=0 bus=dead.
+// Sending is non-blocking (KNX_Test_SessionSendChar queues the character to the
+// timer bit engine and returns, TODO #128). w_avg should sit near KNX_PULSE_US
+// (35 us) now that the capture times the active pulse from its true start
+// (TODO #26); an unpowered bus reads pulses=0 bus=dead.
 
 #include "porttool.h"
 #include "porttool_cmd.h"
@@ -544,10 +550,18 @@ static void knx_tick(uint32_t now_ms)
                     (unsigned long)st.w_avg, (unsigned long)st.d_avg,
                     (unsigned long)st.ms_since_edge);
 
-    /* Frame-mode totals, only in mode=frames. */
+    PortTool_Frame("knx", "%s", body);
+
+    /* Frame-layer counters ride a second !knx.sum line, only in mode=frames.
+     * Carried on the !knx line itself they push it past PORTTOOL_REPLY_MAX
+     * (the combined line ran ~210 bytes, TODO #137); PortTool merges the two
+     * (ptlib/knxwin.go). Split keeps every knx line well inside the limit. */
     if (knx_mode == KNX_MODE_FRAMES) {
-        PortCmd_Append(body, sizeof(body), &n,
-                        " rx_frames=%lu tx_frames=%lu crc_raw=%lu crc_inv=%lu"
+        char sum[PORTTOOL_REPLY_MAX];
+        uint32_t s = 0;
+
+        PortCmd_Append(sum, sizeof(sum), &s,
+                        "rx_frames=%lu tx_frames=%lu crc_raw=%lu crc_inv=%lu"
                         " crc_bad=%lu acks=%lu ack_other=%lu partial=%lu",
                         (unsigned long)knx_rx_frames,
                         (unsigned long)knx_tx_frames,
@@ -557,9 +571,8 @@ static void knx_tick(uint32_t now_ms)
                         (unsigned long)knx_acks,
                         (unsigned long)knx_ack_other,
                         (unsigned long)KNX_Test_SessionPartialFrames());
+        PortTool_Frame("knx.sum", "%s", sum);
     }
-
-    PortTool_Frame("knx", "%s", body);
 }
 
 static void knx_caps(char *out, uint32_t out_len)
