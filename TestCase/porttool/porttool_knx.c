@@ -19,7 +19,7 @@
 //   !knx t=48213 seq=1 rx=0 miss=0 mode=loopback bus=ok vcc=1 ok=1 idle=0
 //        pulses=26 dropped=0 chars=2 bad=0 w_avg=35 d_avg=7 quiet_ms=12
 //   !knx.sum t=48213 rx_frames=3 tx_frames=3 crc_raw=3 crc_inv=0 crc_bad=0
-//        acks=3 ack_other=0 partial=0
+//        acks=3 ack_other=0 partial=0 hidden=0
 //   !knx.rx t=48310 n=9 crc=raw src=15.15.250 dst=1/0/1 apci=gvwrite val=1
 //        raw=BC.FF.FA.08.01.E1.00.81.2F inv=43.00.05.F7.FE.1E.FF.7E.D0
 //   !knx.tx t=48250 n=9 dst=1/0/1 val=1 idle=1 raw=BC.FF.FA.08.01.E1.00.81.2F
@@ -28,6 +28,14 @@
 // periodic !knx line in PORTTOOL_REPLY_MAX. For the same reason mode=frames
 // splits its frame-layer counters onto a second !knx.sum line (TODO #137): the
 // combined line ran past PORTTOOL_REPLY_MAX and was truncated.
+//
+// Noise gets a line budget (decision 261): a frame that fails every check and
+// a lone octet that is no ACK get at most KNX_NOISE_LINES_PER_S !knx.rx lines a
+// second; the rest are only counted (crc_bad, ack_other) and hidden= on !knx.sum
+// says how many went undescribed. One line each let a noisy receive line fill
+// the 115200-baud control line (~10 KB/s measured); printf then waited for room
+// in the transmit ring inside the frame loop, the superloop stopped reading
+// commands and the panel saw the board as not answering for seconds.
 //
 // crc= says which reading passes the check octet: raw (as received), inv (only
 // bit-inverted) or bad. Both readings' octets are reported; the RX polarity is
@@ -97,6 +105,13 @@ static uint32_t knx_crc_inv;    /* frames that passed only bit-inverted */
 static uint32_t knx_crc_bad;    /* frames neither reading could check */
 static uint32_t knx_acks;       /* L_Ack ACK octets - a peer accepted a frame */
 static uint32_t knx_ack_other;  /* lone octets that were NAK, BUSY or neither */
+
+/* The noise line budget (decision 261): lines left in the current second of
+ * HAL_GetTick, and how many noise events went undescribed this session. */
+#define KNX_NOISE_LINES_PER_S 10u
+static uint32_t knx_noise_sec;
+static uint32_t knx_noise_left;
+static uint32_t knx_hidden;
 
 static porttool_echo_t knx_echo;
 
@@ -246,6 +261,9 @@ static int knx_start(const char *args, char *err, uint32_t err_len)
     knx_crc_bad = 0;
     knx_acks = 0;
     knx_ack_other = 0;
+    knx_hidden = 0;
+    knx_noise_sec = HAL_GetTick() / 1000u;
+    knx_noise_left = KNX_NOISE_LINES_PER_S;
     PortTool_EchoReset(&knx_echo);
     knx_due_ms = HAL_GetTick();
     return 1;
@@ -442,6 +460,23 @@ static void knx_report_rx(const uint8_t *f, uint8_t n, uint8_t which)
     PortTool_Frame("knx.rx", "%s", body);
 }
 
+/* Whether one more noise event may have its own line this second. */
+static int knx_noise_line(void)
+{
+    uint32_t sec = HAL_GetTick() / 1000u;
+
+    if (sec != knx_noise_sec) {
+        knx_noise_sec  = sec;
+        knx_noise_left = KNX_NOISE_LINES_PER_S;
+    }
+    if (knx_noise_left == 0u) {
+        knx_hidden++;
+        return 0;
+    }
+    knx_noise_left--;
+    return 1;
+}
+
 static void knx_collect_frames(void)
 {
     uint8_t f[KNX_FRAME_MAX];
@@ -455,16 +490,20 @@ static void knx_collect_frames(void)
             return;
         }
         knx_chars += n;
+        int noise = 0;
         if (n == 1u) {
             /* An acknowledge, not a bad frame. */
             uint8_t kind = KNX_Test_AckKind(f[0]);
             if (kind == KNX_ACK_ACK) { knx_acks++; }
-            else                     { knx_ack_other++; }
+            else                     { knx_ack_other++; noise = 1; }
         } else {
             knx_rx_frames++;
             if      (which == KNX_FRAME_CRC_RAW) { knx_crc_raw++; }
             else if (which == KNX_FRAME_CRC_INV) { knx_crc_inv++; }
-            else                                 { knx_crc_bad++; }
+            else                                 { knx_crc_bad++; noise = 1; }
+        }
+        if (noise && !knx_noise_line()) {
+            continue;
         }
         knx_report_rx(f, n, which);
     }
@@ -562,7 +601,7 @@ static void knx_tick(uint32_t now_ms)
 
         PortCmd_Append(sum, sizeof(sum), &s,
                         "rx_frames=%lu tx_frames=%lu crc_raw=%lu crc_inv=%lu"
-                        " crc_bad=%lu acks=%lu ack_other=%lu partial=%lu",
+                        " crc_bad=%lu acks=%lu ack_other=%lu partial=%lu hidden=%lu",
                         (unsigned long)knx_rx_frames,
                         (unsigned long)knx_tx_frames,
                         (unsigned long)knx_crc_raw,
@@ -570,7 +609,8 @@ static void knx_tick(uint32_t now_ms)
                         (unsigned long)knx_crc_bad,
                         (unsigned long)knx_acks,
                         (unsigned long)knx_ack_other,
-                        (unsigned long)KNX_Test_SessionPartialFrames());
+                        (unsigned long)KNX_Test_SessionPartialFrames(),
+                        (unsigned long)knx_hidden);
         PortTool_Frame("knx.sum", "%s", sum);
     }
 }
