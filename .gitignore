@@ -26,3 +26,6 @@ docs/test/PROD-DOC-REVIEW.html
 # Host tests (tests/): the build tree and this machine's toolchain preset.
 tests/build/
 tests/CMakeUserPresets.json
+
+# Dated result files of the host tests (tests/write_result.cmake), read by the docs' P7.
+Output/

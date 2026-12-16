@@ -166,3 +166,15 @@ target_compile_definitions(boot_fault_test PRIVATE BOOT_FAULT_HOST_TEST)
 target_compile_options(boot_fault_test PRIVATE
   -include ${CMAKE_CURRENT_SOURCE_DIR}/boot_fault/host_area.h)
 add_test(NAME T1-40 COMMAND boot_fault_test)
+
+# --- the dated result file (OpenPLC_Test's selfcheck format) -------------------
+# ctest reads CTestCustom.cmake from the build tree and runs these two commands
+# before and after the tests: every ctest run leaves
+# <repo>/Output/selfcheck/<YYYYMMDD-HHMMSS>.json (gitignored, last 30 kept),
+# which the docs' status check P7 reads. write_result.cmake says what is in it.
+find_package(Git QUIET)
+set(_wr "\\\"${CMAKE_COMMAND}\\\" \\\"-DBIN=${CMAKE_BINARY_DIR}\\\" \\\"-DBOOT_ROOT=${BOOT_ROOT}\\\" \\\"-DGIT=${GIT_EXECUTABLE}\\\"")
+set(_ws "-P \\\"${CMAKE_CURRENT_SOURCE_DIR}/write_result.cmake\\\"")
+file(WRITE "${CMAKE_BINARY_DIR}/CTestCustom.cmake"
+  "set(CTEST_CUSTOM_PRE_TEST \"${_wr} -DPHASE=start ${_ws}\")\n"
+  "set(CTEST_CUSTOM_POST_TEST \"${_wr} -DPHASE=end ${_ws}\")\n")

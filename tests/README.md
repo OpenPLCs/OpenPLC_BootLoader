@@ -39,6 +39,13 @@ file (it is gitignored) that inherits `host` and names the tools, for example:
 then use `--preset local`. The `PATH` entry lets the test binaries find the
 compiler's runtime libraries.
 
+Every ctest run also leaves a dated result file,
+`Output/selfcheck/<YYYYMMDD-HHMMSS>.json` at the repository root (gitignored,
+the last 30 kept): each test's state, the case ids it stands for and this
+repo's commit. ctest writes it itself through the `CTestCustom.cmake` that
+`CMakeLists.txt` puts into the build tree (`write_result.cmake`); the
+documentation's status check reads it.
+
 ## Tests
 
 | ctest name | Case | Source |
