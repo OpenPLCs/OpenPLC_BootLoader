@@ -18,6 +18,23 @@
  *    whole.
  * 4. The board's own telegram, echoed PB14 -> PA10 by a clean loop, decodes
  *    back with its check octet passing at any interrupt latency.
+ * 5. knx.edges sees one falling and one rising edge per single pulse, and
+ *    knx.hist on a clean loop reports no miss, every width 35 us and every
+ *    TX -> RX delay the loop's own, even when the update interrupt is held
+ *    off past the echo: the update ISR has the higher priority, so it stamps
+ *    the pulse before the capture ISR times the echo (at equal priority the
+ *    capture ISR, the lower IRQ number, ran first and judged the echo against
+ *    the previous pulse).
+ * 6. A falling edge the board did not cause never counts as a delay: the
+ *    0.19.1 file timed any edge that landed within a bit period of a stale
+ *    stamp (the 16-bit time base wraps every 65.5 ms), so a busy line filled
+ *    d_avg with noise.
+ *
+ * Interrupts: whatever holds the update ISR off for `latency` us (another
+ * ISR, a critical section) holds the capture ISR off too; when both are
+ * pending the NVIC runs the one with the higher priority first, ties going
+ * to the lower IRQ number (TIM1_CC). One capture register: a second edge
+ * before the capture ISR runs overwrites CCR3 and sets CC3OF.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +45,7 @@
 TIM_TypeDef  sim_tim1, sim_tim12;
 GPIO_TypeDef sim_gpio[8];
 RCC_TypeDef  sim_rcc;
+uint32_t     sim_prio[2];
 
 void TIM8_BRK_TIM12_IRQHandler(void);
 void TIM1_CC_IRQHandler(void);
@@ -62,12 +80,31 @@ void HAL_Delay(uint32_t ms)
 	while (t_us < end) { step(); }
 }
 
+/* A captured edge waiting for the capture ISR. */
+static int cap_pend, cap_over;
+
+static void run_tim1(void)
+{
+	sim_tim1.SR = TIM_SR_CC3IF | (cap_over ? TIM_SR_CC3OF : 0u);
+	TIM1_CC_IRQHandler();
+	sim_tim1.SR = 0;          /* reading CCR3 cleared CC3IF, the ISR CC3OF */
+	cap_pend = 0;
+	cap_over = 0;
+}
+
+/* The capture ISR first when it has the higher priority or ties (lower IRQn). */
+static int tim1_first(void)
+{
+	return sim_prio[TIM1_CC_IRQn] <= sim_prio[TIM8_BRK_TIM12_IRQn];
+}
+
 static void rx_edge(uint16_t t, int level)
 {
 	if (level) { sim_gpio[0].IDR |= GPIO_PIN_10; } else { sim_gpio[0].IDR &= ~GPIO_PIN_10; }
+	if (cap_pend) { cap_over = 1; }
 	sim_tim1.CCR3 = t;
-	sim_tim1.SR  |= TIM_SR_CC3IF;
-	TIM1_CC_IRQHandler();
+	cap_pend = 1;
+	if (pending_isr < 0) { run_tim1(); }   /* nothing holds interrupts off */
 }
 
 /* One microsecond of both timers. With OC1PE set, CCR1 reaches the output
@@ -90,8 +127,10 @@ static void step(void)
 	if (!preload) { ccr1_active = sim_tim12.CCR1; }
 	if (pending_isr == 0) {
 		pending_isr = -1;
+		if (cap_pend && tim1_first()) { run_tim1(); }
 		TIM8_BRK_TIM12_IRQHandler();
 		if (!preload) { ccr1_active = sim_tim12.CCR1; }
+		if (cap_pend) { run_tim1(); }
 	} else if (pending_isr > 0) {
 		pending_isr--;
 	}
@@ -310,6 +349,70 @@ static void test_own_echo(void)
 	latency = 1;
 }
 
+static void test_edges(void)
+{
+	knx_diag_edges_t r;
+
+	loopback = 1;
+	for (latency = 1; latency <= 30; latency += 29) {
+		(void) KNX_Test_DiagEdges(2u, &r);
+		printf("knx.edges, ISR %2d us late: shots=%u moved=%u edges=%u first_us=%d width_us=%d\n",
+		       latency, (unsigned) r.shots, (unsigned) r.moved, (unsigned) r.edges,
+		       (int) r.first_us, (int) r.width_us);
+		CHECK((r.shots == 2u) && (r.moved == 2u) && (r.edges == 4u)
+		      && (r.first_us == echo_delay) && (r.width_us == 35),
+		      "knx.edges: one pulse per shot, echo %d us after it, 35 us wide (ISR %d us late)",
+		      echo_delay, latency);
+	}
+	loopback = 0;
+	latency = 1;
+}
+
+static void test_hist(void)
+{
+	knx_diag_hist_t r;
+
+	loopback = 1;
+	for (latency = 1; latency <= 25; latency += 12) {
+		(void) KNX_Test_DiagHist(1u, &r);
+		printf("knx.hist, ISR %2d us late: tx=%u rx=%u miss=%u w=%u/%u/%u d=%u/%u/%u\n", latency,
+		       (unsigned) r.tx, (unsigned) r.rx, (unsigned) r.miss,
+		       (unsigned) r.w_min, (unsigned) r.w_avg, (unsigned) r.w_max,
+		       (unsigned) r.d_min, (unsigned) r.d_avg, (unsigned) r.d_max);
+		CHECK((r.tx >= 200u) && (r.rx == r.tx) && (r.miss == 0u),
+		      "knx.hist on a clean loop: every pulse heard, no miss (ISR %d us late)", latency);
+		CHECK((r.w_min == 35u) && (r.w_max == 35u) && (r.w_hist[4] == r.tx),
+		      "knx.hist widths all 35 us (ISR %d us late)", latency);
+		CHECK((r.d_min == (uint32_t) echo_delay) && (r.d_max == (uint32_t) echo_delay)
+		      && (r.d_hist[2] == r.tx),
+		      "knx.hist delays all %d us, one per pulse (ISR %d us late)", echo_delay, latency);
+	}
+	loopback = 0;
+	latency = 1;
+}
+
+static void test_delay_ignores_foreign(void)
+{
+	knx_session_stats_t st;
+
+	KNX_Test_SessionStatsReset();
+	loopback = 1;
+	(void) KNX_Test_SessionSendChar(0xFFu);   /* start and parity: two pulses */
+	run_us(3000);
+	loopback = 0;
+	/* 150 ms of somebody else's pulses, one every 60 us: two wraps of the
+	 * 16-bit time base, so some land just after the stale stamp. */
+	for (uint64_t t = t_us + 100u; t < t_us + 150000u; t += 60u) { evs[nev++] = t; }
+	play(t_us + 151000u);
+	KNX_Test_SessionStats(&st);
+	printf("delay samples after 150 ms of foreign pulses: count=%u min=%u max=%u\n",
+	       (unsigned) st.d_count, (unsigned) st.d_min, (unsigned) st.d_max);
+	CHECK((st.d_count == 2u) && (st.d_max == (uint32_t) echo_delay),
+	      "only the board's own two pulses give a delay (got %u samples)", (unsigned) st.d_count);
+	KNX_Test_SessionStatsReset();
+	KNX_Test_SessionFrameReset();
+}
+
 int main(void)
 {
 	sim_gpio[0].IDR = GPIO_PIN_10;   /* /KNX_RX idle high */
@@ -322,6 +425,9 @@ int main(void)
 	test_frame_split();
 	test_good_frames();
 	test_own_echo();
+	test_edges();
+	test_hist();
+	test_delay_ignores_foreign();
 
 	printf(fails ? "T4-12 FAILED (%d)\n" : "T4-12 PASS\n", fails);
 	return fails != 0;

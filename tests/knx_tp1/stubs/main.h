@@ -51,7 +51,8 @@ static inline void HAL_GPIO_Init(GPIO_TypeDef *g, GPIO_InitTypeDef *i){(void)g;(
 static inline void HAL_GPIO_DeInit(GPIO_TypeDef *g, uint32_t p){(void)g;(void)p;}
 static inline void HAL_GPIO_WritePin(GPIO_TypeDef *g, uint32_t p, GPIO_PinState s){(void)g;(void)p;(void)s;}
 static inline void HAL_GPIO_TogglePin(GPIO_TypeDef *g, uint32_t p){(void)g;(void)p;}
-static inline void HAL_NVIC_SetPriority(int n, uint32_t a, uint32_t b){(void)n;(void)a;(void)b;}
+extern uint32_t sim_prio[2];   /* NVIC priority per IRQ, as knx_test.c set it */
+static inline void HAL_NVIC_SetPriority(int n, uint32_t a, uint32_t b){sim_prio[n]=a;(void)b;}
 static inline void HAL_NVIC_EnableIRQ(int n){(void)n;}
 static inline uint32_t HAL_RCC_GetPCLK1Freq(void){return 1000000u;}
 static inline uint32_t HAL_RCC_GetPCLK2Freq(void){return 1000000u;}

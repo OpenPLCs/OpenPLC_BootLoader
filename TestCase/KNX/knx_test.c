@@ -97,6 +97,13 @@ static volatile uint16_t s_txIdx;
 static volatile uint8_t  s_txDone;
 static volatile uint32_t s_txPulses;
 static volatile uint16_t s_txStamp;
+/* 1 while the bit period that started at s_txStamp carries our own pulse and
+ * its echo has not been timed yet: only then is a falling edge's distance from
+ * s_txStamp a TX -> RX delay. Without it any edge that happened to land within
+ * a bit period of a stale stamp (the 16-bit time base wraps every 65.5 ms)
+ * was averaged in - on a noisy bus that is most of them, which is how d_avg
+ * read 36 us in frames mode with the board hardly sending. */
+static volatile uint8_t  s_txStampLive;
 
 /* Per-pulse loss detection: the update ISR judges the previous pulse. */
 static volatile uint8_t  s_expectRx;
@@ -126,6 +133,7 @@ static volatile uint32_t s_pulseDropped;   /* decoder starved */
 
 static volatile uint16_t s_rxRise;
 static volatile uint8_t  s_rxInPulse;
+static volatile uint32_t s_rxOverCaptures;   /* edges lost to CC3OF (debugger) */
 static volatile uint32_t s_lastEdgeMs;   /* bus arbitration: last activity */
 
 /* KNX_OK / KNX_VCC_OK transition log, sampled every bit period */
@@ -305,10 +313,26 @@ void TIM1_CC_IRQHandler(void)
 		return;
 	}
 
-	uint16_t now = (uint16_t) TIM1->CCR3;
-	TIM1->SR = ~(TIM_SR_CC3IF | TIM_SR_CC3OF);
-
+	/* Level first, then the capture, then the flags. Reading CCR3 clears
+	 * CC3IF in hardware, so only CC3OF is cleared by hand: writing CC3IF to 0
+	 * as well would throw away an edge captured after the CCR3 read, and the
+	 * level would then pair with the wrong edge. An edge between the IDR read
+	 * and the CCR3 read overwrites CCR3 and sets CC3OF, so it is seen below. */
 	uint32_t level = KNX_RX_LEVEL() ? 1u : 0u;
+	uint16_t now   = (uint16_t) TIM1->CCR3;
+	uint8_t  lost  = ((TIM1->SR & TIM_SR_CC3OF) != 0u) ? 1u : 0u;
+	TIM1->SR = ~TIM_SR_CC3OF;
+
+	/* Overcapture: at least one edge between the last one handled and `now`
+	 * was never seen, so the level read above belongs to the edge at `now`
+	 * but the pulse that was open (if any) did not end where we would
+	 * measure it. Drop the width; a falling edge at `now` still opens a new
+	 * pulse. Without this, a busy (noisy) line glued several pulses into one
+	 * width - w_avg read 116 us where every real pulse is ~35. */
+	if (lost != 0u) {
+		s_rxOverCaptures++;
+		s_rxInPulse = 0u;
+	}
 
 	s_lastEdgeMs = HAL_GetTick();
 
@@ -329,13 +353,21 @@ void TIM1_CC_IRQHandler(void)
 		s_rxPulses++;
 		s_rxSeen    = 1u;
 
-		uint32_t d = (uint32_t) ((uint16_t) (now - s_txStamp));
-		if (d < KNX_BIT_US) {          /* ignore pulses we did not cause */
-			if (d < s_dMin) { s_dMin = d; }
-			if (d > s_dMax) { s_dMax = d; }
-			s_dSum += d;
-			s_dCnt++;
-			knx_hist_add(s_dHist, KNX_D_EDGES, d);
+		/* TX -> RX delay: only the first falling edge in a bit period that
+		 * carries our own pulse. The TIM12 update ISR runs at a higher priority
+		 * than this one, so when the echo is captured before the update ISR
+		 * got to run, the update ISR still runs first and the stamp is the
+		 * pulse's own. */
+		if (s_txStampLive != 0u) {
+			uint32_t d = (uint32_t) ((uint16_t) (now - s_txStamp));
+			s_txStampLive = 0u;
+			if (d < KNX_BIT_US) {
+				if (d < s_dMin) { s_dMin = d; }
+				if (d > s_dMax) { s_dMax = d; }
+				s_dSum += d;
+				s_dCnt++;
+				knx_hist_add(s_dHist, KNX_D_EDGES, d);
+			}
 		}
 
 		uint16_t pn = (uint16_t) ((s_pulseHead + 1u) & (KNX_PULSE_RING - 1u));
@@ -422,9 +454,15 @@ static void knx_tx_start(void)
 	if (s_tim12TicksPerUs == 0u) { s_tim12TicksPerUs = 1u; }
 	s_txArmed     = 0u;
 	s_txArmedCont = 0u;
+	s_txStampLive = 0u;
 
 	s_txMode = KNX_TX_IDLE;
-	HAL_NVIC_SetPriority(TIM8_BRK_TIM12_IRQn, 5u, 0u);
+	/* One step above the capture ISR (5): when an update and our own echo's
+	 * falling edge are both pending (the update ISR was held off longer than
+	 * the few-us TX -> RX delay), the update ISR must run first, or the echo
+	 * is judged against the previous pulse - a false miss in a burst and a
+	 * lost delay sample. The ISR is a few dozen instructions every 104 us. */
+	HAL_NVIC_SetPriority(TIM8_BRK_TIM12_IRQn, 4u, 0u);
 	HAL_NVIC_EnableIRQ(TIM8_BRK_TIM12_IRQn);
 	(void) HAL_TIM_PWM_Start(&s_htim12, TIM_CHANNEL_1);
 	__HAL_TIM_ENABLE_IT(&s_htim12, TIM_IT_UPDATE);
@@ -494,8 +532,11 @@ void TIM8_BRK_TIM12_IRQHandler(void)
 			s_rxSeen   = 0u;
 			s_expectRx = 1u;
 		}
-		s_txStamp = now;
+		s_txStamp     = now;
+		s_txStampLive = 1u;
 		s_txPulses++;
+	} else {
+		s_txStampLive = 0u;
 	}
 
 	switch (s_txMode) {
@@ -818,6 +859,7 @@ static void knx_stats_reset(void)
 	for (uint8_t i = 0u; i < KNX_HIST_BINS; i++) { s_wHist[i] = 0u; s_dHist[i] = 0u; }
 	s_idleHighSamples = 0u;
 	s_idleSamples     = 0u;
+	s_rxOverCaptures  = 0u;
 	s_stHead = 0u;
 	s_stTail = 0u;
 }

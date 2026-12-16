@@ -62,13 +62,17 @@
 // Bus power
 // ---------------------------------------------------------------------------
 // STKNX draws all its power from the KNX bus (pin 11 KNX_A). With no bus
-// supply the whole isolated side is dead and the MCU sees a clean signature:
+// supply the whole isolated side is dead. What the MCU sees (measured
+// 2026-09-09, bus unplugged and plugged back twice):
 //
-//   bus powered, idle   PH12 HIGH   PD7 HIGH   PA10 LOW
-//   no bus power        PH12 LOW    PD7 LOW    PA10 HIGH
+//   bus powered, idle   PH12 HIGH   PD7 LOW   PA10 HIGH
+//   no bus power        PH12 LOW    PD7 LOW   PA10 HIGH
 //
-// Read those three pins first: they tell bus-power problems apart from anything
-// this file could be doing wrong.
+// PH12 (KNX_VCC_OK) is the only one that follows the bus. PA10 (/KNX_RX) is
+// active low and idles high on the MCU's own pull-up whether or not the bus
+// has power. PD7 (KNX_OK) reads LOW on this board whatever the bus does; why
+// is not known, so it is reported but never judged. Read PH12 first: it tells
+// bus-power problems apart from anything this file could be doing wrong.
 //
 // ---------------------------------------------------------------------------
 // Known deviations from the STKNX / TLP2362 datasheets
