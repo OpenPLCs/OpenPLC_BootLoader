@@ -129,6 +129,13 @@ target_include_directories(port_dac_test PRIVATE port_dac/stubs ${TC_COMMON})
 target_compile_definitions(port_dac_test PRIVATE PORTTOOL_HOST_TEST)
 add_test(NAME T4-06 COMMAND port_dac_test)
 
+# --- T4-12: the fixture's KNX bit engine and frame layer ----------------------
+# The real knx_test.c against a 1 us model of TIM12's PWM and TIM1's capture.
+add_executable(knx_tp1_test ${BOOT_ROOT}/TestCase/KNX/knx_test.c knx_tp1/test_main.c)
+target_include_directories(knx_tp1_test PRIVATE knx_tp1/stubs ${BOOT_ROOT}/TestCase/KNX)
+target_compile_options(knx_tp1_test PRIVATE -Wno-unused-function)
+add_test(NAME T4-12 COMMAND knx_tp1_test)
+
 # The last fault stop in SRAM4 (decision 208): the real boot_fault.c over an array.
 add_executable(boot_fault_test ${IAP}/boot_fault.c boot_fault/test_main.c)
 target_include_directories(boot_fault_test PRIVATE ${IAP})

@@ -193,6 +193,10 @@ int  KNX_Test_SessionPollChar(uint8_t *out, uint8_t *framing_ok);
 /* Frame layer. PollFrame drains every queued character, assembles frames and
  * returns 1 once per completed frame; bad_chars counts the characters that
  * failed framing/parity during this call whether or not a frame closed.
+ * A frame ends when its length octet says so, when the next character starts
+ * more than 17 bit periods after the previous one (the bus went quiet: an
+ * acknowledge or another frame follows), or after 30 ms of silence;
+ * PartialFrames counts the frames closed by the last two.
  * Never blocks. Call FrameReset when a session starts. */
 void     KNX_Test_SessionFrameReset(void);
 int      KNX_Test_SessionPollFrame(uint8_t *out, uint8_t *out_len, uint8_t cap,

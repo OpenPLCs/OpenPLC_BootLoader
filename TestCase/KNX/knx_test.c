@@ -81,9 +81,16 @@ static TIM_HandleTypeDef s_htim1;    /* KNX_RX capture, 1 MHz, 1 tick = 1 us */
 static TIM_HandleTypeDef s_htim12;   /* KNX_TX bit engine */
 
 static uint32_t s_pulseTicks;
+static uint32_t s_tim12TicksPerUs;
 
 /* Transmit */
 static volatile knx_tx_mode_t s_txMode;
+/* What the update ISR last loaded into CCR1's preload register: the bit period
+ * that starts at the next update event emits a pulse when this is 1, and
+ * s_txArmedCont says whether that pulse belongs to a continuous burst (whose
+ * pulses are judged for loss one by one). */
+static volatile uint8_t  s_txArmed;
+static volatile uint8_t  s_txArmedCont;
 static volatile uint8_t  s_txBits[KNX_TX_BITS_MAX];
 static volatile uint16_t s_txLen;
 static volatile uint16_t s_txIdx;
@@ -399,9 +406,22 @@ static void knx_tx_start(void)
 		return;
 	}
 
-	/* Drop CCR1 preload so a write inside the update ISR applies to the bit
-	 * period that is starting rather than the one after it. */
-	TIM12->CCMR1 &= ~TIM_CCMR1_OC1PE;
+	/* CCR1 is preloaded: the update ISR always programs the bit period AFTER the
+	 * one that is starting, and the hardware switches to it at the next update
+	 * event, so a period's level is settled before it begins. Without preload
+	 * (the 0.19.1 and earlier engine) the ISR wrote CCR1 for the period already
+	 * under way: after a pulse period CCR1 still held the pulse width when the
+	 * counter wrapped, so KNX_TX went high at every update that followed a
+	 * logic 0 and stayed high until the ISR got round to clearing CCR1 - a
+	 * stray pulse at the start of every logic-1 bit after a logic-0 bit, as
+	 * wide as the interrupt latency. The application stack does it this way too
+	 * ($CORE_REPO/libraries/OpenPLC_KNX/src/stknx_phy.cpp). */
+	TIM12->CCMR1 |= TIM_CCMR1_OC1PE;
+	TIM12->CCR1   = 0u;
+	s_tim12TicksPerUs = knx_us_to_ticks(clk, 1u);
+	if (s_tim12TicksPerUs == 0u) { s_tim12TicksPerUs = 1u; }
+	s_txArmed     = 0u;
+	s_txArmedCont = 0u;
 
 	s_txMode = KNX_TX_IDLE;
 	HAL_NVIC_SetPriority(TIM8_BRK_TIM12_IRQn, 5u, 0u);
@@ -430,7 +450,18 @@ void TIM8_BRK_TIM12_IRQHandler(void)
 	}
 	TIM12->SR = ~TIM_SR_UIF;
 
-	uint16_t now = (uint16_t) TIM1->CNT;   /* the bit period starts here */
+	/* The bit period started at the update event, a little before this ISR
+	 * runs: take the 1 MHz capture time and step back by how far TIM12 has
+	 * counted since, so TX stamps and RX edges share one time base. */
+	uint16_t now   = (uint16_t) TIM1->CNT;
+	uint32_t since = TIM12->CNT;
+	now = (uint16_t) (now - (uint16_t) (since / s_tim12TicksPerUs));
+
+	/* The level of the period starting now was programmed one pass ago. */
+	uint8_t started     = s_txArmed;
+	uint8_t startedCont = s_txArmedCont;
+	uint8_t next        = 0u;
+	uint8_t nextCont    = 0u;
 
 	/* Status lines, sampled once per bit period. */
 	{
@@ -452,36 +483,36 @@ void TIM8_BRK_TIM12_IRQHandler(void)
 		}
 	}
 
-	switch (s_txMode) {
-	case KNX_TX_CONT:
-		/* Judge the previous pulse before starting this one. */
-		if (s_expectRx != 0u) {
-			if (s_rxSeen == 0u) {
+	if (started != 0u) {
+		if (startedCont != 0u) {
+			/* A burst pulse: judge the previous one before this one starts. */
+			if ((s_expectRx != 0u) && (s_rxSeen == 0u)) {
 				s_misses++;
 				if (s_missFirst == 0u) { s_missFirst = s_txPulses; }
 				s_missLast = s_txPulses;
 			}
+			s_rxSeen   = 0u;
+			s_expectRx = 1u;
 		}
-		s_rxSeen   = 0u;
-		s_expectRx = 1u;
-		s_txStamp  = now;
+		s_txStamp = now;
 		s_txPulses++;
+	}
+
+	switch (s_txMode) {
+	case KNX_TX_CONT:
+		next     = 1u;
+		nextCont = 1u;
 		break;
 
 	case KNX_TX_SEQ:
 		s_expectRx = 0u;
 		if (s_txIdx < s_txLen) {
-			uint8_t emit = s_txBits[s_txIdx];
-			TIM12->CCR1 = emit ? s_pulseTicks : 0u;
-			if (emit != 0u) {
-				s_txStamp = now;
-				s_txPulses++;
-			}
+			next = (s_txBits[s_txIdx] != 0u) ? 1u : 0u;
 			s_txIdx++;
 		} else {
-			TIM12->CCR1 = 0u;
-			s_txMode    = KNX_TX_IDLE;
-			s_txDone    = 1u;
+			/* The last bit started at this update; the next period is idle. */
+			s_txMode = KNX_TX_IDLE;
+			s_txDone = 1u;
 		}
 		break;
 
@@ -489,22 +520,31 @@ void TIM8_BRK_TIM12_IRQHandler(void)
 	default:
 		/* s_expectRx is deliberately left alone: knx_burst() judges the last
 		 * pulse of a burst after the engine has already gone idle. */
-		s_idleSamples++;
-		if (KNX_RX_LEVEL()) { s_idleHighSamples++; }
+		if (started == 0u) {
+			s_idleSamples++;
+			if (KNX_RX_LEVEL()) { s_idleHighSamples++; }
+		}
 		break;
 	}
+
+	/* Preloaded: takes effect at the next update event, never mid-period. */
+	TIM12->CCR1   = (next != 0u) ? s_pulseTicks : 0u;
+	s_txArmed     = next;
+	s_txArmedCont = nextCont;
 }
 
 static void knx_tx_set_continuous(uint8_t on)
 {
+	/* Only the mode changes here: the update ISR is the one writer of CCR1, so
+	 * a burst starts and ends on whole bit periods. The first pulse goes out
+	 * one period after the next update; after switching off, a pulse already
+	 * programmed still goes out (and is counted and judged like the others). */
 	if (on != 0u) {
 		s_expectRx  = 0u;
 		s_rxSeen    = 0u;
-		TIM12->CCR1 = s_pulseTicks;
 		s_txMode    = KNX_TX_CONT;
 	} else {
 		s_txMode    = KNX_TX_IDLE;
-		TIM12->CCR1 = 0u;
 	}
 }
 
@@ -959,6 +999,21 @@ static uint8_t  s_sesOutWhich;
 static uint8_t  s_sesOutReady;
 static uint32_t s_sesLastMs;
 static uint32_t s_sesPartial;
+static uint16_t s_sesPrevT0;     /* start time of the frame's last character */
+/* A character that turned out to open the next frame, kept for the next call
+ * while the frame before it waits to be taken. */
+static uint8_t  s_sesHeld;
+static uint8_t  s_sesHeldByte;
+static uint8_t  s_sesHeldOk;
+static uint16_t s_sesHeldT0;
+
+/* Characters of one frame start 13 bit periods apart (11 bits and the two
+ * idle bits); the acknowledge starts 15 idle bits after the frame's last
+ * character, i.e. 26 bit periods after that character began, and the next
+ * frame later still. A start further than this from the previous character's
+ * is never the same frame. Same bound as the application stack's
+ * FRAME_GAP_MAX_US ($CORE_REPO/libraries/OpenPLC_KNX/src/stknx_tp1.c). */
+#define KNX_FRAME_GAP_MAX_US   (17u * KNX_BIT_US)
 
 void KNX_Test_SessionFrameReset(void)
 {
@@ -966,6 +1021,7 @@ void KNX_Test_SessionFrameReset(void)
     s_sesOutLen   = 0u;
     s_sesOutReady = 0u;
     s_sesPartial  = 0u;
+    s_sesHeld     = 0u;
     s_sesLastMs   = HAL_GetTick();
 }
 
@@ -1024,15 +1080,48 @@ static void knx_ses_frame_timeout(void)
 int KNX_Test_SessionPollFrame(uint8_t *out, uint8_t *out_len, uint8_t cap,
                               uint8_t *which, uint8_t *bad_chars)
 {
-    uint8_t b = 0u, ok = 0u;
     uint8_t bad = 0u;
 
     /* Stops taking characters the moment a frame is ready: only one completed
      * frame is held, so draining past it would overwrite the first of two
      * frames that arrived back to back. The characters stay queued in the
      * decoder's own ring for the next call. */
-    while ((s_sesOutReady == 0u) && (KNX_Test_SessionPollChar(&b, &ok) != 0)) {
-        if (ok == 0u) { bad++; }
+    while (s_sesOutReady == 0u) {
+        uint8_t  b = 0u, ok = 0u;
+        uint16_t t0 = 0u;
+
+        if (s_sesHeld != 0u) {
+            /* Already counted when it was first taken. */
+            b  = s_sesHeldByte;
+            ok = s_sesHeldOk;
+            t0 = s_sesHeldT0;
+            s_sesHeld = 0u;
+        } else {
+            uint16_t slots = 0u;
+            uint8_t  sOk = 0u, pOk = 0u, tOk = 0u;
+
+            if (knx_decoder_poll(&slots, &t0) == 0u) {
+                break;
+            }
+            ok = knx_decode_char(slots, &b, &sOk, &pOk, &tOk);
+            if (ok == 0u) { bad++; }
+        }
+
+        /* A frame whose length never came out right (a misread octet 5, a
+         * corrupted character) used to run on into the acknowledge and the
+         * next frame until 16 octets or 30 ms of silence: the start-to-start
+         * gap ends it where the bus did. */
+        if ((s_sesLen != 0u)
+            && ((uint16_t) (t0 - s_sesPrevT0) > KNX_FRAME_GAP_MAX_US)) {
+            s_sesHeld     = 1u;
+            s_sesHeldByte = b;
+            s_sesHeldOk   = ok;
+            s_sesHeldT0   = t0;
+            s_sesPartial++;
+            knx_ses_publish(knx_frame_which(s_sesFrame, s_sesLen));
+            break;
+        }
+        s_sesPrevT0 = t0;
         knx_ses_feed(b);
     }
     knx_ses_frame_timeout();

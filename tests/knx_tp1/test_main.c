@@ -1,0 +1,328 @@
+/* T4-12: the fixture's KNX bit engine and frame layer (TestCase/KNX/knx_test.c)
+ * on the PC, against a 1 us-step model of TIM12's PWM output and the TIM1
+ * capture path.
+ *
+ * 1. A telegram goes out as exactly its logic-0 pulses, each a full 35 us
+ *    starting on a bit boundary, however late the update interrupt runs. The
+ *    0.19.1 engine wrote CCR1 for the period already under way, so after every
+ *    logic 0 KNX_TX went high at the update and stayed high until the ISR
+ *    cleared it: a stray pulse at the start of each logic-1 bit after a
+ *    logic-0 bit. Its own receiver read those as extra logic 0s (2026-12-16,
+ *    board ...0029: every telegram it sent came back as a bad frame starting
+ *    38.FE.F0.00 for BC.FF.FA.0A, while the PC got it intact).
+ * 2. A frame whose length never adds up ends where the bus went quiet: the
+ *    acknowledge and the next telegram come out on their own instead of being
+ *    glued onto it (the same day: a misread echo took the 0xCC and the first
+ *    three octets of the next real telegram, which the board then lost).
+ * 3. Good frames, their acknowledges and back-to-back frames still come out
+ *    whole.
+ * 4. The board's own telegram, echoed PB14 -> PA10 by a clean loop, decodes
+ *    back with its check octet passing at any interrupt latency.
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "main.h"
+#include "knx_test.h"
+
+TIM_TypeDef  sim_tim1, sim_tim12;
+GPIO_TypeDef sim_gpio[8];
+RCC_TypeDef  sim_rcc;
+
+void TIM8_BRK_TIM12_IRQHandler(void);
+void TIM1_CC_IRQHandler(void);
+
+static uint64_t t_us;
+static uint32_t ccr1_active;           /* CCR1's shadow: what the output compares */
+static int      latency = 1;           /* us from the update event to the ISR */
+static int      pending_isr = -1;
+static int      in_step;
+static uint8_t  tx_wave[400000];       /* PB14 level, one entry per us */
+
+/* Loop: PB14 edges come back on PA10, inverted (/KNX_RX is active low). */
+static int      loopback;
+static const int echo_delay = 3;
+#define RXQ 4096
+static uint64_t rxq_t[RXQ];
+static uint8_t  rxq_l[RXQ];
+static int      rxq_h, rxq_n;
+
+static void step(void);
+
+/* A busy-wait on the tick must see time pass. */
+uint32_t HAL_GetTick(void)
+{
+	if (!in_step) { step(); }
+	return (uint32_t) (t_us / 1000u);
+}
+
+void HAL_Delay(uint32_t ms)
+{
+	uint64_t end = t_us + ms * 1000u + 1000u;
+	while (t_us < end) { step(); }
+}
+
+static void rx_edge(uint16_t t, int level)
+{
+	if (level) { sim_gpio[0].IDR |= GPIO_PIN_10; } else { sim_gpio[0].IDR &= ~GPIO_PIN_10; }
+	sim_tim1.CCR3 = t;
+	sim_tim1.SR  |= TIM_SR_CC3IF;
+	TIM1_CC_IRQHandler();
+}
+
+/* One microsecond of both timers. With OC1PE set, CCR1 reaches the output
+ * only at the update event; without it, every write is live. */
+static void step(void)
+{
+	static uint8_t prev;
+	int preload;
+	uint8_t lv;
+
+	in_step = 1;
+	preload = (sim_tim12.CCMR1 & TIM_CCMR1_OC1PE) != 0u;
+	sim_tim12.CNT++;
+	if (sim_tim12.CNT > sim_tim12.ARR) {
+		sim_tim12.CNT = 0;
+		if (preload) { ccr1_active = sim_tim12.CCR1; }
+		sim_tim12.SR |= TIM_SR_UIF;
+		pending_isr = latency;
+	}
+	if (!preload) { ccr1_active = sim_tim12.CCR1; }
+	if (pending_isr == 0) {
+		pending_isr = -1;
+		TIM8_BRK_TIM12_IRQHandler();
+		if (!preload) { ccr1_active = sim_tim12.CCR1; }
+	} else if (pending_isr > 0) {
+		pending_isr--;
+	}
+
+	lv = (uint8_t) (sim_tim12.CNT < ccr1_active);
+	if (t_us < sizeof tx_wave) { tx_wave[t_us] = lv; }
+	if (loopback && (lv != prev) && (rxq_n < RXQ)) {
+		int k = (rxq_h + rxq_n) % RXQ;
+		rxq_t[k] = t_us + (uint64_t) echo_delay;
+		rxq_l[k] = lv ? 0u : 1u;
+		rxq_n++;
+	}
+	prev = lv;
+	while ((rxq_n != 0) && (rxq_t[rxq_h] <= t_us)) {
+		rx_edge((uint16_t) rxq_t[rxq_h], rxq_l[rxq_h]);
+		rxq_h = (rxq_h + 1) % RXQ;
+		rxq_n--;
+	}
+
+	t_us++;
+	sim_tim1.CNT = (uint16_t) t_us;
+	in_step = 0;
+}
+
+static void run_us(uint32_t us)
+{
+	while (us--) { step(); }
+}
+
+/* --- Received frames, as porttool_knx.c takes them ------------------------ */
+
+static int  nframes;
+static char frames[32][200];
+
+static void poll_frames(void)
+{
+	uint8_t f[KNX_FRAME_MAX], n = 0, which = 0, bad = 0;
+
+	while (KNX_Test_SessionPollFrame(f, &n, sizeof f, &which, &bad)) {
+		char *p;
+		if (nframes >= 32) { return; }
+		p = frames[nframes++];
+		p += sprintf(p, "n=%u %s ", n, (which == KNX_FRAME_CRC_RAW) ? "raw"
+		                             : (which == KNX_FRAME_CRC_INV) ? "inv" : "bad");
+		for (int i = 0; i < n; i++) { p += sprintf(p, "%s%02X", i ? "." : "", f[i]); }
+	}
+}
+
+/* --- Bus pulses from other senders ----------------------------------------- */
+
+static uint64_t evs[20000];
+static int      nev;
+
+static int even_parity_bit(uint8_t b) { return __builtin_popcount(b) & 1; }
+
+/* The pulses of n octets, the first starting at t0 us, 13 bit periods apart. */
+static void add_octets(uint64_t t0, const uint8_t *o, int n)
+{
+	for (int k = 0; k < n; k++) {
+		uint64_t c = t0 + (uint64_t) k * 13u * 104u;
+		int lv[11];
+		lv[0] = 0;
+		for (int i = 0; i < 8; i++) { lv[1 + i] = (o[k] >> i) & 1; }
+		lv[9]  = even_parity_bit(o[k]);
+		lv[10] = 1;
+		for (int i = 0; i < 11; i++) {
+			if (!lv[i]) { evs[nev++] = c + (uint64_t) i * 104u; }
+		}
+	}
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
+	return (x < y) ? -1 : (x > y);
+}
+
+/* Plays the queued pulses (35 us each) until `until`, polling frames. */
+static void play(uint64_t until)
+{
+	int i = 0;
+	uint64_t ends[64];
+	int nends = 0;
+
+	qsort(evs, (size_t) nev, sizeof evs[0], cmp_u64);
+	while (t_us < until) {
+		while ((i < nev) && (evs[i] <= t_us)) {
+			rx_edge((uint16_t) evs[i], 0);
+			ends[nends++] = evs[i] + 35u;
+			i++;
+		}
+		for (int k = 0; k < nends; k++) {
+			if (ends[k] <= t_us) {
+				rx_edge((uint16_t) ends[k], 1);
+				ends[k] = ends[--nends];
+				k--;
+			}
+		}
+		step();
+		if ((t_us % 200u) == 0u) { poll_frames(); }
+	}
+	poll_frames();
+	nev = 0;
+}
+
+/* --- Checks ----------------------------------------------------------------- */
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
+
+/* PB14 pulses in [a, b): how many, and how many are not a full 35 us. */
+static void tx_pulses(uint64_t a, uint64_t b, int *count, int *stray)
+{
+	*count = 0;
+	*stray = 0;
+	for (uint64_t t = a; t < b; t++) {
+		if (tx_wave[t] && !tx_wave[t - 1]) {
+			uint64_t e = t;
+			while ((e < b) && tx_wave[e]) { e++; }
+			(*count)++;
+			if ((e - t) != 35u) { (*stray)++; }
+		}
+	}
+}
+
+/* The telegram ...0029 sent on 2026-12-16: 1/2/3 <- DPT 9 0x1CE2. */
+static const uint8_t TG[] = { 0xBC, 0xFF, 0xFA, 0x0A, 0x03, 0xE3, 0x00, 0x80, 0x1C, 0xE2, 0xD2 };
+static const char   *TG_RAW = "n=11 raw BC.FF.FA.0A.03.E3.00.80.1C.E2.D2";
+
+static void send_tg(void)
+{
+	uint8_t out[KNX_FRAME_MAX], idle = 0;
+	(void) KNX_Test_SessionSendGroupWriteData(0xFFFAu, 0x0A03u, &TG[8], 2u, out, sizeof out, &idle);
+}
+
+static void test_tx_pulses(void)
+{
+	int want = 0;
+
+	for (unsigned k = 0; k < sizeof TG; k++) {
+		want += 1 + (8 - __builtin_popcount(TG[k])) + (even_parity_bit(TG[k]) ? 0 : 1);
+	}
+	for (latency = 1; latency <= 40; latency += 13) {
+		uint64_t a = t_us;
+		int c, s;
+		send_tg();
+		run_us(20000);
+		tx_pulses(a, t_us, &c, &s);
+		printf("TX, ISR %2d us late: %d pulses (want %d), %d not 35 us\n", latency, c, want, s);
+		CHECK((c == want) && (s == 0), "TX with the ISR %d us late", latency);
+		KNX_Test_SessionFrameReset();
+		run_us(5000);
+	}
+	latency = 1;
+}
+
+static void test_frame_split(void)
+{
+	static const uint8_t echo[] = { 0x38, 0xFE, 0xF0, 0x00, 0x04, 0x84, 0x00, 0x00, 0xC3, 0x0E, 0x31, 0xC8 };
+	static const uint8_t ack[]  = { 0xCC };
+	static const uint8_t foreign[] = { 0xBC, 0x90, 0x0C, 0x3D, 0x04, 0xE3, 0x00, 0x80, 0x06, 0x22, 0xA1 };
+	uint64_t t0 = t_us + 2000u;
+	/* Acknowledge: 15 idle bits after the last character's stop bit. */
+	uint64_t ack_t = t0 + 11u * 13u * 104u + 11u * 104u + 15u * 104u;
+
+	KNX_Test_SessionFrameReset();
+	nframes = 0;
+	add_octets(t0, echo, (int) sizeof echo);
+	add_octets(ack_t, ack, 1);
+	add_octets(ack_t + 20000u, foreign, (int) sizeof foreign);
+	play(t0 + 120000u);
+	for (int i = 0; i < nframes; i++) { printf("split %d: %s\n", i, frames[i]); }
+	CHECK(nframes == 3, "a misread frame, its acknowledge and the next frame: want 3 frames, got %d", nframes);
+	CHECK((nframes > 0) && (strncmp(frames[0], "n=12 bad 38.FE", 14) == 0), "the misread frame alone");
+	CHECK((nframes > 1) && (strcmp(frames[1], "n=1 bad CC") == 0), "the acknowledge alone");
+	CHECK((nframes > 2) && (strcmp(frames[2], "n=11 raw BC.90.0C.3D.04.E3.00.80.06.22.A1") == 0),
+	      "the next telegram whole, check octet passing");
+}
+
+static void test_good_frames(void)
+{
+	static const uint8_t a1[]  = { 0xBC, 0x90, 0x0C, 0x3D, 0x04, 0xE3, 0x00, 0x80, 0x06, 0x18, 0x9B };
+	static const uint8_t ack[] = { 0xCC };
+	uint64_t t0 = t_us + 2000u;
+	uint64_t ack_t = t0 + 10u * 13u * 104u + 11u * 104u + 15u * 104u;
+
+	KNX_Test_SessionFrameReset();
+	nframes = 0;
+	add_octets(t0, a1, (int) sizeof a1);
+	add_octets(ack_t, ack, 1);
+	/* The next frame 50 idle bits after the acknowledge. */
+	add_octets(ack_t + 11u * 104u + 50u * 104u, a1, (int) sizeof a1);
+	play(t0 + 100000u);
+	for (int i = 0; i < nframes; i++) { printf("good %d: %s\n", i, frames[i]); }
+	CHECK((nframes == 3) && (strncmp(frames[0], "n=11 raw", 8) == 0)
+	      && (strcmp(frames[1], "n=1 bad CC") == 0) && (strncmp(frames[2], "n=11 raw", 8) == 0),
+	      "frame, acknowledge, frame");
+}
+
+static void test_own_echo(void)
+{
+	loopback = 1;
+	for (latency = 1; latency <= 20; latency += 6) {
+		KNX_Test_SessionFrameReset();
+		run_us(10000);
+		poll_frames();
+		nframes = 0;
+		send_tg();
+		for (int i = 0; i < 500; i++) { run_us(100); poll_frames(); }
+		printf("echo, ISR %2d us late:", latency);
+		for (int i = 0; i < nframes; i++) { printf(" [%s]", frames[i]); }
+		printf("\n");
+		CHECK((nframes == 1) && (strcmp(frames[0], TG_RAW) == 0), "own telegram back with the ISR %d us late", latency);
+	}
+	loopback = 0;
+	latency = 1;
+}
+
+int main(void)
+{
+	sim_gpio[0].IDR = GPIO_PIN_10;   /* /KNX_RX idle high */
+	sim_gpio[7].IDR = GPIO_PIN_12;   /* KNX_VCC_OK: bus powered */
+	(void) KNX_Test_SessionInit();
+	KNX_Test_SessionFrameReset();
+	run_us(1000);
+
+	test_tx_pulses();
+	test_frame_split();
+	test_good_frames();
+	test_own_echo();
+
+	printf(fails ? "T4-12 FAILED (%d)\n" : "T4-12 PASS\n", fails);
+	return fails != 0;
+}
