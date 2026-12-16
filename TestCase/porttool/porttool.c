@@ -12,6 +12,7 @@
 #include "main.h"
 #include "usart.h"          /* huart4: the RS232 log port is also the command port */
 #include "calib_area.h"     /* pt.cal: where the calibration area is, how long */
+#include "knx_tx_level.h"   /* pt.id: which KNX TX circuit this image is for */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -502,12 +503,21 @@ static void reply_caps(void)
     (void)PortTool_RunCaps(1);
 }
 
+/* An image for the KNX TX circuit under test says so on pt.id; the released
+ * circuit's (the default) adds nothing, so its reply is what it always was. */
+#if KNX_TX_IDLE_HIGH
+#define PORTTOOL_ID_KNX_TX " knx_tx=idle_high"
+#else
+#define PORTTOOL_ID_KNX_TX ""
+#endif
+
 static void reply_id(void)
 {
     /* From the UID registers directly: no IAP code is linked in. */
     const volatile uint32_t *uid = (const volatile uint32_t *)UID_BASE;
 
-    printf("OK uid=%08lX%08lX%08lX porttool=%s rx_errors=%lu rx_dropped=%lu\r\n",
+    printf("OK uid=%08lX%08lX%08lX porttool=%s rx_errors=%lu rx_dropped=%lu"
+           PORTTOOL_ID_KNX_TX "\r\n",
            (unsigned long)uid[0], (unsigned long)uid[1], (unsigned long)uid[2],
            PORTTOOL_VERSION, (unsigned long)rx_errors,
            (unsigned long)rx_dropped);

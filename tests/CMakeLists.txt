@@ -116,9 +116,15 @@ else()
 endif()
 
 # --- T1-36: every output at 0 from the first bootloader statement (decision 81)
+# Once per KNX TX circuit (IAPServer/knx_tx_level.h): KNX_TX idles low on the
+# released one, high on the one under test (KNX_TX_IDLE_HIGH=1).
 add_executable(safe_outputs_test ${IAP}/safe_outputs.c safe_outputs/test_main.c)
 target_include_directories(safe_outputs_test PRIVATE safe_outputs/stubs ${IAP})
 add_test(NAME T1-36 COMMAND safe_outputs_test)
+add_executable(safe_outputs_test_txhigh ${IAP}/safe_outputs.c safe_outputs/test_main.c)
+target_include_directories(safe_outputs_test_txhigh PRIVATE safe_outputs/stubs ${IAP})
+target_compile_definitions(safe_outputs_test_txhigh PRIVATE KNX_TX_IDLE_HIGH=1)
+add_test(NAME T1-36.txhigh COMMAND safe_outputs_test_txhigh)
 
 # --- T4-06: the fixture's AO buffer off at 0, on otherwise (decision 152) ------
 set(TC_COMMON "${BOOT_ROOT}/TestCase/common")
@@ -130,11 +136,28 @@ target_compile_definitions(port_dac_test PRIVATE PORTTOOL_HOST_TEST)
 add_test(NAME T4-06 COMMAND port_dac_test)
 
 # --- T4-12: the fixture's KNX bit engine and frame layer ----------------------
-# The real knx_test.c against a 1 us model of TIM12's PWM and TIM1's capture.
-add_executable(knx_tp1_test ${BOOT_ROOT}/TestCase/KNX/knx_test.c knx_tp1/test_main.c)
-target_include_directories(knx_tp1_test PRIVATE knx_tp1/stubs ${BOOT_ROOT}/TestCase/KNX)
-target_compile_options(knx_tp1_test PRIVATE -Wno-unused-function)
-add_test(NAME T4-12 COMMAND knx_tp1_test)
+# The real knx_test.c against a 1 us model of TIM12's PWM and TIM1's capture,
+# once per KNX TX circuit (knx_tx_level.h): T4-12 the released one (idle low),
+# T4-12.txhigh the one under test (idle high), and that one again with the
+# blocking send (KNX_TX_BLOCKING=1).
+foreach(variant "T4-12:knx_tp1_test:" "T4-12.txhigh:knx_tp1_test_txhigh:KNX_TX_IDLE_HIGH=1"
+                "T4-12.txhigh-blocking:knx_tp1_test_txhigh_blk:KNX_TX_IDLE_HIGH=1,KNX_TX_BLOCKING=1")
+  string(REPLACE ":" ";" parts "${variant}")
+  list(GET parts 0 case)
+  list(GET parts 1 exe)
+  list(LENGTH parts nparts)
+  add_executable(${exe} ${BOOT_ROOT}/TestCase/KNX/knx_test.c knx_tp1/test_main.c)
+  target_include_directories(${exe} PRIVATE knx_tp1/stubs ${BOOT_ROOT}/TestCase/KNX ${IAP})
+  target_compile_options(${exe} PRIVATE -Wno-unused-function)
+  if(nparts GREATER 2)
+    list(GET parts 2 defs)
+    if(NOT defs STREQUAL "")
+      string(REPLACE "," ";" defs "${defs}")
+      target_compile_definitions(${exe} PRIVATE ${defs})
+    endif()
+  endif()
+  add_test(NAME ${case} COMMAND ${exe})
+endforeach()
 
 # The last fault stop in SRAM4 (decision 208): the real boot_fault.c over an array.
 add_executable(boot_fault_test ${IAP}/boot_fault.c boot_fault/test_main.c)

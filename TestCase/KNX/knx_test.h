@@ -14,6 +14,8 @@
 //   Bit period                    104 us  (9600 bit/s)
 //   Logic 1 / idle                KNX_TX low for the whole 104 us
 //   Logic 0 / active pulse        KNX_TX high 35 us, then low 69 us
+//   (levels at STKNX pin 24, and at PB14 on the released TX circuit; the TX
+//   circuit under test inverts PB14 once more - see "TX chain" below)
 //   KNX_RX                        high only while an active pulse is on the
 //                                 bus, low during equalization and idle
 //
@@ -45,6 +47,12 @@
 //   output releases and R94 holds STKNX pin 24 high, i.e. the transceiver
 //   sinks bus current continuously.  STKNX's own 6 uA pull-down on pin 24
 //   cannot fight a 10k pull-up.  Park PB14 driven low.
+//
+// TX chain under test (2026-12-16), built with KNX_TX_IDLE_HIGH=1
+// (IAPServer/knx_tx_level.h): one more inverting stage after U12, so PB14
+// high -> STKNX pin 24 low -> idle, and the active pulse is PB14 LOW for
+// 35 us.  Here PB14 is parked high, TIM12_CH1 runs with OCPOLARITY_LOW, and
+// a powered-off MCU (U12 released) leaves pin 24 low, i.e. idle.
 //
 // RX chain, non-inverting but with an undriven high level:
 //   VCCCORE -> R89 332R -> U13 LED anode; LED cathode -> STKNX pin 23.  STKNX

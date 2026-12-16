@@ -8,7 +8,8 @@
 #ifndef SAFE_OUTPUTS_H_
 #define SAFE_OUTPUTS_H_
 
-/* Drives the eleven pins low as push-pull outputs. Needs no HAL and no clock tree,
+/* Drives the eleven pins as push-pull outputs, low (KNX_TX at its idle level,
+ * knx_tx_level.h). Needs no HAL and no clock tree,
  * so main() calls it before anything else is initialised, and
  * server_jump_to_app() calls it again after HAL_DeInit() has reset the GPIO
  * ports. The relays are not here: MX_GPIO_Init() already drives them low. */

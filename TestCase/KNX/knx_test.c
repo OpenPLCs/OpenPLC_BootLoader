@@ -6,6 +6,7 @@
 
 #include "main.h"
 #include "knx_test.h"
+#include "knx_tx_level.h"   /* the idle level of KNX_TX: which TX circuit */
 
 /* --- KNX TP1 timing, datasheet DocID031327 Rev 1 section 5.1 ------------- */
 
@@ -39,6 +40,12 @@
 
 #define KNX_TX_PORT            GPIOB
 #define KNX_TX_PIN             GPIO_PIN_14
+/* The level of a bit period without a pulse, and the PWM polarity that gives
+ * it: with CCR1 = 0 the channel's reference is inactive all period, and
+ * OCPOLARITY_LOW turns inactive into a steady HIGH and the 35 us pulse into
+ * a LOW (knx_tx_level.h). */
+#define KNX_TX_IDLE_PINSTATE   ((KNX_TX_IDLE_LEVEL != 0u) ? GPIO_PIN_SET : GPIO_PIN_RESET)
+#define KNX_TX_OCPOLARITY      ((KNX_TX_IDLE_LEVEL != 0u) ? TIM_OCPOLARITY_LOW : TIM_OCPOLARITY_HIGH)
 #define KNX_RX_PORT            GPIOA
 #define KNX_RX_PIN             GPIO_PIN_10
 #define KNX_RX_PIN_NR              10u
@@ -70,7 +77,7 @@ static const uint16_t KNX_D_EDGES[KNX_HIST_BINS - 1u] = {  2u,  3u,  4u,  6u,  8
 /* --- Transmit engine modes ---------------------------------------------- */
 
 typedef enum {
-	KNX_TX_IDLE = 0,   /* CCR1 held at 0, KNX_TX stays low */
+	KNX_TX_IDLE = 0,   /* CCR1 held at 0, KNX_TX stays at its idle level */
 	KNX_TX_CONT,       /* one active pulse every bit period, forever */
 	KNX_TX_SEQ         /* walk s_txBits once, then fall back to IDLE */
 } knx_tx_mode_t;
@@ -184,19 +191,24 @@ static uint32_t knx_us_to_ticks(uint32_t clk, uint32_t us)
 
 /* --- Pin setup ---------------------------------------------------------- */
 
-/* Drive KNX_TX low, the STKNX transmitter's idle state. Never leave this pin
- * floating - see the TX chain note in knx_test.h. */
+/* Drive KNX_TX at the STKNX transmitter's idle level (low on the released
+ * circuit, high on the one under test, knx_tx_level.h). Never leave this pin
+ * floating - see the TX chain note in knx_test.h. The output data is set
+ * before the pin becomes an output, and the pin goes straight from whatever
+ * it was (the boot's safe output, or the timer) to the GPIO output: no
+ * HAL_GPIO_DeInit() in between, which left it floating (analog mode) for a
+ * moment - on the released circuit a floating PB14 is an active level. */
 static void knx_tx_park_gpio(void)
 {
 	GPIO_InitTypeDef g = { 0 };
 
-	HAL_GPIO_DeInit(KNX_TX_PORT, KNX_TX_PIN);
+	HAL_GPIO_WritePin(KNX_TX_PORT, KNX_TX_PIN, KNX_TX_IDLE_PINSTATE);
 	g.Pin   = KNX_TX_PIN;
 	g.Mode  = GPIO_MODE_OUTPUT_PP;
 	g.Pull  = GPIO_NOPULL;
 	g.Speed = GPIO_SPEED_FREQ_LOW;
 	HAL_GPIO_Init(KNX_TX_PORT, &g);
-	HAL_GPIO_WritePin(KNX_TX_PORT, KNX_TX_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(KNX_TX_PORT, KNX_TX_PIN, KNX_TX_IDLE_PINSTATE);
 }
 
 /* Switch PA10's internal pull-up without disturbing its mode, so the A/B test
@@ -405,6 +417,12 @@ void TIM1_CC_IRQHandler(void)
 
 /* --- KNX_TX bit engine: TIM12_CH1 PWM ----------------------------------- */
 
+#if KNX_TX_IDLE_HIGH
+#define KNX_TX_START_NOTE ", TX idle high"
+#else
+#define KNX_TX_START_NOTE ""
+#endif
+
 static void knx_tx_start(void)
 {
 	GPIO_InitTypeDef   g  = { 0 };
@@ -416,8 +434,10 @@ static void knx_tx_start(void)
 
 	__HAL_RCC_TIM12_CLK_ENABLE();
 
-	/* PWM mode 1 counting up: the output is high from the update event until
-	 * the CC1 match, so CCR1 is the pulse width and CCR1 = 0 holds it low. */
+	/* PWM mode 1 counting up: the reference is active from the update event
+	 * until the CC1 match, so CCR1 is the pulse width and CCR1 = 0 holds the
+	 * output at the idle level. KNX_TX_OCPOLARITY maps active to the pulse
+	 * level: high on the released TX circuit, low on the one under test. */
 	s_htim12.Instance               = TIM12;
 	s_htim12.Init.Prescaler         = 0u;
 	s_htim12.Init.CounterMode       = TIM_COUNTERMODE_UP;
@@ -431,7 +451,7 @@ static void knx_tx_start(void)
 
 	oc.OCMode     = TIM_OCMODE_PWM1;
 	oc.Pulse      = 0u;                /* start silent */
-	oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+	oc.OCPolarity = KNX_TX_OCPOLARITY;
 	oc.OCFastMode = TIM_OCFAST_DISABLE;
 	if (HAL_TIM_PWM_ConfigChannel(&s_htim12, &oc, TIM_CHANNEL_1) != HAL_OK) {
 		printf("** KNX: TIM12 CH1 config FAILED\r\n");
@@ -443,8 +463,8 @@ static void knx_tx_start(void)
 	 * event, so a period's level is settled before it begins. Without preload
 	 * (the 0.19.1 and earlier engine) the ISR wrote CCR1 for the period already
 	 * under way: after a pulse period CCR1 still held the pulse width when the
-	 * counter wrapped, so KNX_TX went high at every update that followed a
-	 * logic 0 and stayed high until the ISR got round to clearing CCR1 - a
+	 * counter wrapped, so KNX_TX went active at every update that followed a
+	 * logic 0 and stayed active until the ISR got round to clearing CCR1 - a
 	 * stray pulse at the start of every logic-1 bit after a logic-0 bit, as
 	 * wide as the interrupt latency. The application stack does it this way too
 	 * ($CORE_REPO/libraries/OpenPLC_KNX/src/stknx_phy.cpp). */
@@ -467,7 +487,9 @@ static void knx_tx_start(void)
 	(void) HAL_TIM_PWM_Start(&s_htim12, TIM_CHANNEL_1);
 	__HAL_TIM_ENABLE_IT(&s_htim12, TIM_IT_UPDATE);
 
-	/* Only now hand the pin over: the channel is already driving it low. */
+	/* Only now hand the pin over: the channel is enabled with CCR1 = 0 and
+	 * already drives the idle level, the same level the GPIO output holds, so
+	 * the switch to the alternate function is not an edge. */
 	g.Pin       = KNX_TX_PIN;
 	g.Mode      = GPIO_MODE_AF_PP;
 	g.Pull      = GPIO_NOPULL;
@@ -476,7 +498,7 @@ static void knx_tx_start(void)
 	HAL_GPIO_Init(KNX_TX_PORT, &g);
 
 	printf("   TIM12 %" PRIu32 " Hz -> bit %" PRIu32 " ticks (%u us), pulse "
-	       "%" PRIu32 " ticks (%u us)\r\n",
+	       "%" PRIu32 " ticks (%u us)" KNX_TX_START_NOTE "\r\n",
 	       clk, period, (unsigned) KNX_BIT_US,
 	       s_pulseTicks, (unsigned) KNX_PULSE_US);
 }

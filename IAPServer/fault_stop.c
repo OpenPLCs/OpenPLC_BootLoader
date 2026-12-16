@@ -11,6 +11,7 @@
 
 #include "fault_stop.h"
 #include "stm32h7xx.h"
+#include "knx_tx_level.h"   /* KNX_TX_IDLE_HIGH: lines naming it are this copy only */
 
 typedef struct {
     GPIO_TypeDef *port;
@@ -31,7 +32,9 @@ static const fault_pin_t k_off[] = {
     { GPIOE,  5U },   /* DO8 */
     { GPIOA,  4U },   /* AO1 VIN */
     { GPIOA,  5U },   /* AO2 VIN */
+#if !KNX_TX_IDLE_HIGH
     { GPIOB, 14U },   /* KNX_TX */
+#endif /* KNX_TX_IDLE_HIGH */
     { GPIOI,  8U },   /* RY1 */
     { GPIOI, 10U },   /* RY2 */
     { GPIOI, 11U },   /* RY3 */
@@ -87,6 +90,9 @@ void fault_stop(void)
     for (unsigned i = 0U; i < (sizeof(k_off) / sizeof(k_off[0])); i++) {
         drive(k_off[i].port, k_off[i].pin, 0);
     }
+#if KNX_TX_IDLE_HIGH
+    drive(GPIOB, 14U, 1);   /* KNX_TX_IDLE_HIGH: the TX circuit under test idles high */
+#endif /* KNX_TX_IDLE_HIGH */
     drive(LED3_PORT, LED3_PIN, 0);
 
     SysTick->CTRL = 0U;
