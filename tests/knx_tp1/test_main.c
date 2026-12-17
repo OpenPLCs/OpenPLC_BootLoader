@@ -5,7 +5,7 @@
  * 1. A telegram goes out as exactly its logic-0 pulses, each a full 35 us
  *    starting on a bit boundary, however late the update interrupt runs. The
  *    0.19.1 engine wrote CCR1 for the period already under way, so after every
- *    logic 0 KNX_TX went high at the update and stayed high until the ISR
+ *    logic 0 KNX_TX went active at the update and stayed active until the ISR
  *    cleared it: a stray pulse at the start of each logic-1 bit after a
  *    logic-0 bit. Its own receiver read those as extra logic 0s (2026-12-16,
  *    board ...0029: every telegram it sent came back as a bad frame starting
@@ -29,17 +29,17 @@
  *    0.19.1 file timed any edge that landed within a bit period of a stale
  *    stamp (the 16-bit time base wraps every 65.5 ms), so a busy line filled
  *    d_avg with noise.
- * 7. KNX_TX's polarity (IAPServer/knx_tx_level.h). This file is built once per
- *    TX circuit (CMakeLists.txt: T4-12 the released one, idle low, pulse high;
- *    T4-12.txhigh the one under test, idle high, pulse low; T4-12.txhigh-
- *    blocking the same with KNX_TX_BLOCKING=1). Every check above counts
- *    pulses as "PB14 at the active level", so each runs for both. On top:
+ * 7. KNX_TX's polarity: PB14 idles high and a logic 0 is a 35 us low pulse
+ *    (the TX chain inverts once more after U12, knx_test.h). Every check
+ *    above counts pulses as "PB14 at the active level" (low). This file is
+ *    built twice (CMakeLists.txt: T4-12, and T4-12.blocking with
+ *    KNX_TX_BLOCKING=1, the send waiting for the bit engine). On top:
  *    PB14 sits at the idle level from the boot's safe output through the
  *    whole bring-up - the park, the timer set-up and the hand-over to the
  *    timer's alternate function never show the active level or a floating
- *    pin, not even for an instant - TIM12 CH1's polarity bit (CC1P) is set
- *    exactly when idle is high, and over the whole run PB14 is never floating
- *    and every active stretch is a whole 35 us.
+ *    pin, not even for an instant - TIM12 CH1's polarity bit (CC1P) is set,
+ *    and over the whole run PB14 is never floating and every active stretch
+ *    is a whole 35 us.
  *
  * Interrupts: whatever holds the update ISR off for `latency` us (another
  * ISR, a critical section) holds the capture ISR off too; when both are
@@ -59,13 +59,9 @@ RCC_TypeDef  sim_rcc;
 uint32_t     sim_prio[2];
 int          sim_pb14_mode = SIM_PIN_FLOAT;
 
-/* What this build expects, from the switch itself rather than knx_tx_level.h,
- * so a header that maps it wrongly fails here. */
-#ifndef KNX_TX_IDLE_HIGH
-#define KNX_TX_IDLE_HIGH 0
-#endif
-#define PB14_IDLE    ((uint8_t) (KNX_TX_IDLE_HIGH ? 1u : 0u))
-#define PB14_ACTIVE  ((uint8_t) (KNX_TX_IDLE_HIGH ? 0u : 1u))
+/* KNX_TX (PB14): high = idle, low = the active pulse. */
+#define PB14_IDLE    ((uint8_t) 1u)
+#define PB14_ACTIVE  ((uint8_t) 0u)
 #define PB14_FLOAT   ((uint8_t) 2u)
 
 void TIM8_BRK_TIM12_IRQHandler(void);
@@ -83,7 +79,7 @@ static uint8_t  tx_wave[400000];       /* PB14 level (0, 1, PB14_FLOAT), one ent
 static uint32_t pb14_float_us, pb14_bad_runs, pb14_runs, pb14_run_len;
 static int      pb14_touches, pb14_touches_not_idle;
 
-/* Loop: PB14 edges come back on PA10, inverted (/KNX_RX is active low). */
+/* Loop: PB14's active pulses come back on PA10 as lows (/KNX_RX is active low). */
 static int      loopback;
 static const int echo_delay = 3;
 #define RXQ 4096
@@ -336,9 +332,8 @@ static void test_polarity_idle(uint64_t init_end)
 	CHECK(pb14_touches >= 3, "the bring-up parks PB14, sets the timer up and hands the pin over (%d calls)", pb14_touches);
 	CHECK(pb14_touches_not_idle == 0, "PB14 at the idle level at every step of the bring-up (%d not)", pb14_touches_not_idle);
 	CHECK(sim_pb14_mode == SIM_PIN_AF, "PB14 on the timer after the bring-up");
-	CHECK(((sim_tim12.CCER & TIM_CCER_CC1E) != 0u)
-	      && (((sim_tim12.CCER & TIM_CCER_CC1P) != 0u) == (KNX_TX_IDLE_HIGH != 0)),
-	      "TIM12 CH1 on, CC1P %s", KNX_TX_IDLE_HIGH ? "set (idle high)" : "clear (idle low)");
+	CHECK(((sim_tim12.CCER & TIM_CCER_CC1E) != 0u) && ((sim_tim12.CCER & TIM_CCER_CC1P) != 0u),
+	      "TIM12 CH1 on, CC1P set (idle high, pulse low)");
 	CHECK(((sim_gpio[1].ODR & GPIO_PIN_14) != 0u) == (PB14_IDLE != 0u),
 	      "the GPIO output data behind the timer holds the idle level too");
 	for (uint64_t t = 0; t < init_end; t++) {
@@ -520,11 +515,11 @@ int main(void)
 	sim_gpio[0].IDR = GPIO_PIN_10;   /* /KNX_RX idle high */
 	sim_gpio[7].IDR = GPIO_PIN_12;   /* KNX_VCC_OK: bus powered */
 	/* What the boot left (safe_outputs.c, T1-36): PB14 a GPIO output at idle. */
-	if (PB14_IDLE) { sim_gpio[1].ODR |= GPIO_PIN_14; } else { sim_gpio[1].ODR &= ~GPIO_PIN_14; }
+	sim_gpio[1].ODR |= GPIO_PIN_14;
 	sim_pb14_mode = SIM_PIN_OUTPUT;
-	printf("T4-12: KNX_TX_IDLE_HIGH=%d%s\n", KNX_TX_IDLE_HIGH,
+	printf("T4-12%s\n",
 #if defined(KNX_TX_BLOCKING) && KNX_TX_BLOCKING
-	       ", KNX_TX_BLOCKING=1"
+	       ": KNX_TX_BLOCKING=1"
 #else
 	       ""
 #endif

@@ -392,7 +392,7 @@ static int knx_set(const char *args, char *err, uint32_t err_len)
 
 static void knx_stop(void)
 {
-    /* Nothing to undo: the bit engine idles PB14 low by itself. */
+    /* Nothing to undo: the bit engine idles PB14 high by itself. */
 }
 
 /* One line per received frame, with both readings of its octets. */

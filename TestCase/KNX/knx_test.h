@@ -14,8 +14,8 @@
 //   Bit period                    104 us  (9600 bit/s)
 //   Logic 1 / idle                KNX_TX low for the whole 104 us
 //   Logic 0 / active pulse        KNX_TX high 35 us, then low 69 us
-//   (levels at STKNX pin 24, and at PB14 on the released TX circuit; the TX
-//   circuit under test inverts PB14 once more - see "TX chain" below)
+//   (levels at STKNX pin 24; PB14 is the inverse: high = idle, a 35 us low
+//   pulse = logic 0 - see "TX chain" below)
 //   KNX_RX                        high only while an active pulse is on the
 //                                 bus, low during equalization and idle
 //
@@ -37,22 +37,17 @@
 //   KNX_Prog_LED PG11   heartbeat only
 //   KNX_Prog_KEY PG9    SHARED WITH BOOT0 - this test never drives it
 //
-// TX chain, non-inverting end to end:
+// TX chain, inverting end to end:
 //   +3V3 -> U12 LED anode; LED cathode -> R88 332R -> PB14.  PB14 low lights
 //   the LED, PB14 high leaves it dark.  U12 is a TLP2362: inverting, open
-//   collector, LED on -> output low.  R94 10k to VCCCORE pulls the output up.
-//   So PB14 high -> STKNX pin 24 high -> active pulse.  PB14 low -> idle.
-//
-//   *** PB14 must never be left floating: with no LED current the
-//   output releases and R94 holds STKNX pin 24 high, i.e. the transceiver
-//   sinks bus current continuously.  STKNX's own 6 uA pull-down on pin 24
-//   cannot fight a 10k pull-up.  Park PB14 driven low.
-//
-// TX chain under test (2026-12-16), built with KNX_TX_IDLE_HIGH=1
-// (IAPServer/knx_tx_level.h): one more inverting stage after U12, so PB14
-// high -> STKNX pin 24 low -> idle, and the active pulse is PB14 LOW for
-// 35 us.  Here PB14 is parked high, TIM12_CH1 runs with OCPOLARITY_LOW, and
-// a powered-off MCU (U12 released) leaves pin 24 low, i.e. idle.
+//   collector, LED on -> output low, pulled up to VCCCORE.  One more
+//   inverting stage after U12 drives STKNX pin 24.
+//   So PB14 high -> STKNX pin 24 low -> idle.  PB14 low -> active pulse:
+//   a logic 0 is PB14 LOW for 35 us.  PB14 is parked driven high and
+//   TIM12_CH1 runs with OCPOLARITY_LOW.  With no LED current (MCU unpowered,
+//   in reset, PB14 floating) U12 releases and pin 24 sits low, i.e. idle.
+//   (The first board revision had no stage after U12, so the levels were the
+//   other way round; that circuit was a design error and is not supported.)
 //
 // RX chain, non-inverting but with an undriven high level:
 //   VCCCORE -> R89 332R -> U13 LED anode; LED cathode -> STKNX pin 23.  STKNX

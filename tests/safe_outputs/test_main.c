@@ -3,9 +3,8 @@
  * outputs at 0, with their GPIO clocks on, and touches no other pin.
  * Pins from $HW GPIO assignment rows 92-93, 99-106, and KNX_TX (PB14) from
  * $PROD/docs/hardware/HARDWARE-FACTS.md. Decision 81.
- * KNX_TX is driven to its idle level instead: low on the released TX circuit
- * (T1-36), high on the one under test (T1-36.txhigh, KNX_TX_IDLE_HIGH=1,
- * IAPServer/knx_tx_level.h).
+ * KNX_TX is driven high instead, its idle level (the TX chain inverts once
+ * more after U12).
  */
 #include <stdio.h>
 #include "main.h"
@@ -24,16 +23,11 @@ static void check(int ok, const char *what)
 	}
 }
 
-/* From the switch itself, not knx_tx_level.h, so a header that maps it wrongly fails. */
-#ifndef KNX_TX_IDLE_HIGH
-#define KNX_TX_IDLE_HIGH 0
-#endif
-
 static const struct { int port; unsigned pin; unsigned level; const char *name; } k_expected[] = {
 	{1, 13, 0, "DO1 PB13"}, {1, 0, 0, "DO2 PB0"}, {7, 15, 0, "DO3 PH15"}, {4, 4, 0, "DO4 PE4"},
 	{0, 8, 0, "DO5 PA8"},   {0, 9, 0, "DO6 PA9"}, {8, 7, 0, "DO7 PI7"},   {4, 5, 0, "DO8 PE5"},
 	{0, 4, 0, "AO1 PA4"},   {0, 5, 0, "AO2 PA5"},
-	{1, 14, KNX_TX_IDLE_HIGH ? 1u : 0u, "KNX_TX PB14"},
+	{1, 14, 1, "KNX_TX PB14"},
 };
 
 int main(void)
@@ -51,7 +45,7 @@ int main(void)
 			fake_gpio[i].OTYPER = 0xFFFFUL;
 		}
 		fake_rcc.AHB4ENR = 0;
-		printf("-- KNX_TX_IDLE_HIGH=%d, output data before: all %s\n", KNX_TX_IDLE_HIGH, run ? "low" : "high");
+		printf("-- output data before: all %s\n", run ? "low" : "high");
 
 		safe_outputs_init();
 

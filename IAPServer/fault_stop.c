@@ -11,36 +11,34 @@
 
 #include "fault_stop.h"
 #include "stm32h7xx.h"
-#include "knx_tx_level.h"   /* KNX_TX_IDLE_HIGH: lines naming it are this copy only */
 
 typedef struct {
     GPIO_TypeDef *port;
     uint8_t pin;
+    uint8_t high;   /* the safe level: 0 everywhere but KNX_TX */
 } fault_pin_t;
 
-/* Driven low as push-pull outputs. DO and AO pins as in safe_outputs.c
- * ($HW GPIO assignment rows 92-93, 99-106), KNX_TX low = bus idle, and the
- * relay coils, which MX_GPIO_Init() drives low at boot. */
+/* Driven as push-pull outputs to their safe level. DO and AO pins as in
+ * safe_outputs.c ($HW GPIO assignment rows 92-93, 99-106) and the relay coils,
+ * which MX_GPIO_Init() drives low at boot, all low; KNX_TX high = bus idle. */
 static const fault_pin_t k_off[] = {
-    { GPIOB, 13U },   /* DO1 */
-    { GPIOB,  0U },   /* DO2 */
-    { GPIOH, 15U },   /* DO3 */
-    { GPIOE,  4U },   /* DO4 */
-    { GPIOA,  8U },   /* DO5 */
-    { GPIOA,  9U },   /* DO6 */
-    { GPIOI,  7U },   /* DO7 */
-    { GPIOE,  5U },   /* DO8 */
-    { GPIOA,  4U },   /* AO1 VIN */
-    { GPIOA,  5U },   /* AO2 VIN */
-#if !KNX_TX_IDLE_HIGH
-    { GPIOB, 14U },   /* KNX_TX */
-#endif /* KNX_TX_IDLE_HIGH */
-    { GPIOI,  8U },   /* RY1 */
-    { GPIOI, 10U },   /* RY2 */
-    { GPIOI, 11U },   /* RY3 */
-    { GPIOG,  7U },   /* RY4 */
-    { GPIOG,  3U },   /* RY5 */
-    { GPIOD,  3U },   /* RY6 */
+    { GPIOB, 13U, 0U },   /* DO1 */
+    { GPIOB,  0U, 0U },   /* DO2 */
+    { GPIOH, 15U, 0U },   /* DO3 */
+    { GPIOE,  4U, 0U },   /* DO4 */
+    { GPIOA,  8U, 0U },   /* DO5 */
+    { GPIOA,  9U, 0U },   /* DO6 */
+    { GPIOI,  7U, 0U },   /* DO7 */
+    { GPIOE,  5U, 0U },   /* DO8 */
+    { GPIOA,  4U, 0U },   /* AO1 VIN */
+    { GPIOA,  5U, 0U },   /* AO2 VIN */
+    { GPIOB, 14U, 1U },   /* KNX_TX */
+    { GPIOI,  8U, 0U },   /* RY1 */
+    { GPIOI, 10U, 0U },   /* RY2 */
+    { GPIOI, 11U, 0U },   /* RY3 */
+    { GPIOG,  7U, 0U },   /* RY4 */
+    { GPIOG,  3U, 0U },   /* RY5 */
+    { GPIOD,  3U, 0U },   /* RY6 */
 };
 
 #define LED3_PORT      GPIOE   /* PE2, high = on (HARDWARE-FACTS.md, "三个 LED") */
@@ -88,11 +86,8 @@ void fault_stop(void)
         DAC1->CR = 0U;
     }
     for (unsigned i = 0U; i < (sizeof(k_off) / sizeof(k_off[0])); i++) {
-        drive(k_off[i].port, k_off[i].pin, 0);
+        drive(k_off[i].port, k_off[i].pin, k_off[i].high);
     }
-#if KNX_TX_IDLE_HIGH
-    drive(GPIOB, 14U, 1);   /* KNX_TX_IDLE_HIGH: the TX circuit under test idles high */
-#endif /* KNX_TX_IDLE_HIGH */
     drive(LED3_PORT, LED3_PIN, 0);
 
     SysTick->CTRL = 0U;

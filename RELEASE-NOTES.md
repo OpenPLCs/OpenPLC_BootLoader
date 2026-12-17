@@ -19,6 +19,15 @@ already has firmware on it.
 - **After a watchdog reset the sketch is not started again by itself.** The
   board stays in upload mode, so a fixed sketch can go straight up; RESET runs
   the sketch as usual.
+- **`KNX_TX` (PB14) has the opposite polarity: it idles high, and a logic 0
+  is a 35 µs low pulse.** The KNX transmit circuit now has one more inverting
+  stage after the optocoupler U12. The bootloader drives PB14 high at power-up
+  and in a fault stop, and the board package's `OpenPLC_KNX` library sends with
+  the new polarity. ⚠️ **Boards with the earlier transmit circuit (no stage
+  after U12) must not be used**: that circuit was a design error, and with
+  this firmware PB14's idle level holds their KNX transceiver in the active
+  state. Bootloader, board package and the production fixture image all have
+  to be from this release.
 
 ## 0.2.0
 
@@ -143,7 +152,8 @@ flash it again over ST-Link only if you want the corrected boot log.
   and nothing ever read them back. The state sector now holds firmware metadata
   only, with its first 8 KiB reserved for calibration data.
 - **Every output stays at 0 until the sketch first writes it.** The bootloader
-  drives the digital outputs low, the analog outputs to 0 mA and `KNX_TX` low,
+  drives the digital outputs low, the analog outputs to 0 mA and `KNX_TX` to
+  the bus idle level (low in 0.2.0; high from the next release, see above),
   rather than leaving them to whatever a floating pin does. The per-output
   table is in the `OpenPLC_Ports` README, "Outputs at power-up, reset and power
   loss".
