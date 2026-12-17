@@ -12,10 +12,10 @@
 // itself. From the datasheet (DocID031327 Rev 1, section 5.1, page 17):
 //
 //   Bit period                    104 us  (9600 bit/s)
-//   Logic 1 / idle                KNX_TX low for the whole 104 us
-//   Logic 0 / active pulse        KNX_TX high 35 us, then low 69 us
-//   (levels at STKNX pin 24; PB14 is the inverse: high = idle, a 35 us low
-//   pulse = logic 0 - see "TX chain" below)
+//   Logic 1 / idle                STKNX TXD (pin 24) low the whole 104 us
+//   Logic 0 / active pulse        pin 24 high 35 us, then low 69 us
+//   (PB14, KNX_TX, is the inverse: high = idle, a 35 us low pulse =
+//   logic 0 - see "TX chain" below)
 //   KNX_RX                        high only while an active pulse is on the
 //                                 bus, low during equalization and idle
 //
