@@ -28,6 +28,20 @@ already has firmware on it.
   this firmware PB14's idle level holds their KNX transceiver in the active
   state. Bootloader, board package and the production fixture image all have
   to be from this release.
+- **Your sketch now runs on the same hardware setup as the bootloader and the
+  production test firmware.** The board package used to set the chip up its
+  own way. Now: the CPU runs at 400 MHz from the 25 MHz crystal (was 480 MHz
+  from the internal RC oscillator), so sketches run about a sixth slower and
+  serial baud rates and `millis()` follow the crystal; the external SDRAM runs
+  at 100 MHz, the clock its timings are rated for (at 120 MHz it was outside
+  the chip's specification); the MPU is set up like the bootloader's; a
+  MemManage, BusFault or UsageFault is reported under its own name instead of
+  as a HardFault. Ethernet uses the bootloader's buffers and settings, so TCP
+  can run at the full 100 Mbit/s rate, and leaves about 22 KB more RAM for your
+  variables. `RS485` lets the USART switch the transceiver's direction, so
+  `RS485.write()` returns as soon as the bytes are queued instead of waiting
+  until they have been sent. The SD card runs at the fastest clock the card
+  allows (25 or 50 MHz).
 
 ## 0.2.0
 
@@ -498,6 +512,10 @@ needs a re-upload list, which `IAPTool getapprevoked` gives you.
   `Checksum and signature OK`.
 - ~~GPT-partitioned SD cards on a real board.~~ **Verified 2026-11-14**: a GPT
   card is recognised, written and read back on a real board.
+- **The board package's new hardware setup on a board** (400 MHz, SDRAM at
+  100 MHz, MPU, Ethernet buffers, RS485 direction by the USART). It is the
+  setup the bootloader and the production test firmware were measured with,
+  and every example compiles, but no sketch has run on it yet.
 - Long-term stability under a real OpenPLC runtime.
 
 There is no second secret: the board holds only public keys.
